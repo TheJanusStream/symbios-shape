@@ -1,3 +1,4 @@
+use symbios_shape::expr::Expr;
 use symbios_shape::grammar::parse_ops;
 use symbios_shape::model::FaceProfile;
 use symbios_shape::ops::{
@@ -9,7 +10,7 @@ use symbios_shape::{Interpreter, Quat, Scope, ShapeError, Vec3};
 fn slot(size: SplitSize, rule: &str) -> SplitSlot {
     SplitSlot {
         size,
-        rule: rule.to_string(),
+        rule: rule.into(),
     }
 }
 
@@ -52,7 +53,10 @@ fn extrude_sets_y_size() {
     let mut interp = Interpreter::new();
     interp.add_rule(
         "R",
-        vec![ShapeOp::Extrude(7.5), ShapeOp::I("Box".to_string())],
+        vec![
+            ShapeOp::Extrude(Expr::lit(7.5)),
+            ShapeOp::I("Box".to_string()),
+        ],
     );
     let scope = Scope::new(Vec3::ZERO, Quat::IDENTITY, Vec3::new(10.0, 0.0, 10.0));
     let model = interp.derive(scope, "R").unwrap();
@@ -67,7 +71,10 @@ fn extrude_on_face_scope_sets_z_size() {
     let mut interp = Interpreter::new();
     interp.add_rule(
         "R",
-        vec![ShapeOp::Extrude(0.2), ShapeOp::I("Wall".to_string())],
+        vec![
+            ShapeOp::Extrude(Expr::lit(0.2)),
+            ShapeOp::I("Wall".to_string()),
+        ],
     );
     let scope = Scope::new(Vec3::ZERO, Quat::IDENTITY, Vec3::new(4.0, 3.0, 0.0));
     let model = interp.derive(scope, "R").unwrap();
@@ -90,7 +97,10 @@ fn taper_propagates_to_terminal() {
     let mut interp = Interpreter::new();
     interp.add_rule(
         "R",
-        vec![ShapeOp::Taper(0.6), ShapeOp::I("Cone".to_string())],
+        vec![
+            ShapeOp::Taper(Expr::lit(0.6)),
+            ShapeOp::I("Cone".to_string()),
+        ],
     );
     let model = interp.derive(unit_scope(), "R").unwrap();
     assert!(
@@ -114,7 +124,7 @@ fn scale_multiplies_size() {
     interp.add_rule(
         "R",
         vec![
-            ShapeOp::Scale(Vec3::new(0.5, 2.0, 1.0)),
+            ShapeOp::Scale([Expr::lit(0.5), Expr::lit(2.0), Expr::lit(1.0)]),
             ShapeOp::I("S".to_string()),
         ],
     );
@@ -134,7 +144,7 @@ fn translate_moves_position() {
     interp.add_rule(
         "R",
         vec![
-            ShapeOp::Translate(Vec3::new(1.0, 2.0, 3.0)),
+            ShapeOp::Translate([Expr::lit(1.0), Expr::lit(2.0), Expr::lit(3.0)]),
             ShapeOp::I("T".to_string()),
         ],
     );
@@ -155,10 +165,10 @@ fn split_y_positions_are_sequential() {
         "R",
         vec![ShapeOp::Split {
             axis: Axis::Y,
-            slots: vec![
-                slot(SplitSize::Absolute(3.0), "A"),
-                slot(SplitSize::Absolute(4.0), "B"),
-                slot(SplitSize::Absolute(3.0), "C"),
+            entries: vec![
+                slot(SplitSize::abs(3.0), "A").into(),
+                slot(SplitSize::abs(4.0), "B").into(),
+                slot(SplitSize::abs(3.0), "C").into(),
             ],
             snap: None,
         }],
@@ -181,10 +191,10 @@ fn split_floating_fills_remainder() {
         "R",
         vec![ShapeOp::Split {
             axis: Axis::Y,
-            slots: vec![
-                slot(SplitSize::Absolute(2.0), "Base"),
-                slot(SplitSize::Floating(3.0), "Mid"),
-                slot(SplitSize::Floating(1.0), "Top"),
+            entries: vec![
+                slot(SplitSize::abs(2.0), "Base").into(),
+                slot(SplitSize::float(3.0), "Mid").into(),
+                slot(SplitSize::float(1.0), "Top").into(),
             ],
             snap: None,
         }],
@@ -205,9 +215,9 @@ fn split_x_widths_correct() {
         "Facade",
         vec![ShapeOp::Split {
             axis: Axis::X,
-            slots: vec![
-                slot(SplitSize::Floating(1.0), "L"),
-                slot(SplitSize::Floating(1.0), "R"),
+            entries: vec![
+                slot(SplitSize::float(1.0), "L").into(),
+                slot(SplitSize::float(1.0), "R").into(),
             ],
             snap: None,
         }],
@@ -228,8 +238,8 @@ fn repeat_tile_count_and_sizes() {
         "R",
         vec![ShapeOp::Repeat {
             axis: Axis::X,
-            tile_sizes: vec![2.0],
-            rule: "W".to_string(),
+            tile_sizes: vec![Expr::lit(2.0)],
+            rule: "W".into(),
         }],
     );
     let scope = Scope::new(Vec3::ZERO, Quat::IDENTITY, Vec3::new(7.0, 3.0, 1.0));
@@ -248,8 +258,8 @@ fn repeat_zero_tiles_when_scope_too_small() {
         "R",
         vec![ShapeOp::Repeat {
             axis: Axis::X,
-            tile_sizes: vec![5.0],
-            rule: "W".to_string(),
+            tile_sizes: vec![Expr::lit(5.0)],
+            rule: "W".into(),
         }],
     );
     let scope = Scope::new(Vec3::ZERO, Quat::IDENTITY, Vec3::new(4.0, 3.0, 1.0));
@@ -265,8 +275,8 @@ fn repeat_pattern_list_cycles_and_preserves_ratios() {
         "R",
         vec![ShapeOp::Repeat {
             axis: Axis::X,
-            tile_sizes: vec![2.0, 1.5, 3.0],
-            rule: "Bay".to_string(),
+            tile_sizes: vec![Expr::lit(2.0), Expr::lit(1.5), Expr::lit(3.0)],
+            rule: "Bay".into(),
         }],
     );
     let scope = Scope::new(Vec3::ZERO, Quat::IDENTITY, Vec3::new(13.0, 1.0, 1.0));
@@ -295,8 +305,8 @@ fn repeat_pattern_list_stretches_proportionally() {
         "R",
         vec![ShapeOp::Repeat {
             axis: Axis::X,
-            tile_sizes: vec![2.0, 1.5, 3.0],
-            rule: "Bay".to_string(),
+            tile_sizes: vec![Expr::lit(2.0), Expr::lit(1.5), Expr::lit(3.0)],
+            rule: "Bay".into(),
         }],
     );
     let scope = Scope::new(Vec3::ZERO, Quat::IDENTITY, Vec3::new(14.0, 1.0, 1.0));
@@ -321,8 +331,8 @@ fn repeat_pattern_list_partial_cycle_at_end() {
         "R",
         vec![ShapeOp::Repeat {
             axis: Axis::X,
-            tile_sizes: vec![2.0, 1.5, 3.0],
-            rule: "Bay".to_string(),
+            tile_sizes: vec![Expr::lit(2.0), Expr::lit(1.5), Expr::lit(3.0)],
+            rule: "Bay".into(),
         }],
     );
     let scope = Scope::new(Vec3::ZERO, Quat::IDENTITY, Vec3::new(9.0, 1.0, 1.0));
@@ -345,7 +355,7 @@ fn comp_faces_emits_six_terminals() {
         "R",
         vec![ShapeOp::Comp(CompTarget::Faces(vec![CompFaceCase {
             selector: FaceSelector::All,
-            rule: "Face".to_string(),
+            rule: "Face".into(),
         }]))],
     );
     let model = interp.derive(unit_scope(), "R").unwrap();
@@ -360,11 +370,11 @@ fn comp_faces_top_rule_selected() {
         vec![ShapeOp::Comp(CompTarget::Faces(vec![
             CompFaceCase {
                 selector: FaceSelector::Top,
-                rule: "Roof".to_string(),
+                rule: "Roof".into(),
             },
             CompFaceCase {
                 selector: FaceSelector::All,
-                rule: "Wall".to_string(),
+                rule: "Wall".into(),
             },
         ]))],
     );
@@ -392,15 +402,15 @@ fn comp_faces_side_matches_four_walls() {
         vec![ShapeOp::Comp(CompTarget::Faces(vec![
             CompFaceCase {
                 selector: FaceSelector::Top,
-                rule: "Top".to_string(),
+                rule: "Top".into(),
             },
             CompFaceCase {
                 selector: FaceSelector::Bottom,
-                rule: "Bot".to_string(),
+                rule: "Bot".into(),
             },
             CompFaceCase {
                 selector: FaceSelector::Side,
-                rule: "Side".to_string(),
+                rule: "Side".into(),
             },
         ]))],
     );
@@ -421,7 +431,7 @@ fn comp_faces_unmapped_face_skipped() {
         "R",
         vec![ShapeOp::Comp(CompTarget::Faces(vec![CompFaceCase {
             selector: FaceSelector::Top,
-            rule: "Roof".to_string(),
+            rule: "Roof".into(),
         }]))],
     );
     let model = interp.derive(unit_scope(), "R").unwrap();
@@ -433,7 +443,7 @@ fn comp_faces_unmapped_face_skipped() {
 #[test]
 fn rule_delegates_to_subrule() {
     let mut interp = Interpreter::new();
-    interp.add_rule("A", vec![ShapeOp::Rule("B".to_string())]);
+    interp.add_rule("A", vec![ShapeOp::Rule("B".into())]);
     interp.add_rule("B", vec![ShapeOp::I("Leaf".to_string())]);
     let model = interp.derive(unit_scope(), "A").unwrap();
     assert_eq!(model.len(), 1);
@@ -445,7 +455,7 @@ fn rule_delegates_to_subrule() {
 #[test]
 fn depth_limit_enforced() {
     let mut interp = Interpreter::new();
-    interp.add_rule("A", vec![ShapeOp::Rule("A".to_string())]);
+    interp.add_rule("A", vec![ShapeOp::Rule("A".into())]);
     interp.max_depth = 10;
     assert!(matches!(
         interp.derive(unit_scope(), "A"),
@@ -461,8 +471,8 @@ fn terminal_limit_enforced() {
         "R",
         vec![ShapeOp::Repeat {
             axis: Axis::X,
-            tile_sizes: vec![1.0],
-            rule: "T".to_string(),
+            tile_sizes: vec![Expr::lit(1.0)],
+            rule: "T".into(),
         }],
     );
     interp.max_terminals = 5;
@@ -518,8 +528,8 @@ fn translate_overflow_to_infinity_rejected() {
     interp.add_rule(
         "R",
         vec![
-            ShapeOp::Translate(Vec3::new(f64::MAX, 0.0, 0.0)),
-            ShapeOp::Translate(Vec3::new(f64::MAX, 0.0, 0.0)),
+            ShapeOp::Translate([Expr::lit(f64::MAX), Expr::lit(0.0), Expr::lit(0.0)]),
+            ShapeOp::Translate([Expr::lit(f64::MAX), Expr::lit(0.0), Expr::lit(0.0)]),
             ShapeOp::I("Leaf".to_string()),
         ],
     );
@@ -559,10 +569,10 @@ fn roof_trig_overflow_large_scope_rejected() {
     interp.add_rule(
         "R",
         vec![ShapeOp::Roof {
-            config: RoofConfig::new(RoofType::Gable, 89.0),
+            spec: RoofConfig::new(RoofType::Gable, 89.0).into(),
             cases: vec![RoofCase {
                 selector: RoofFaceSelector::Slope,
-                rule: "Tiles".to_string(),
+                rule: "Tiles".into(),
             }],
         }],
     );
@@ -581,14 +591,14 @@ fn roof_large_overhang_overflow_rejected() {
     interp.add_rule(
         "R",
         vec![ShapeOp::Roof {
-            config: {
+            spec: {
                 let mut c = RoofConfig::new(RoofType::Pyramid, 45.0);
                 c.overhang = f64::MAX * 0.9;
-                c
+                symbios_shape::ops::RoofSpec::from(c)
             },
             cases: vec![RoofCase {
                 selector: RoofFaceSelector::Slope,
-                rule: "Tiles".to_string(),
+                rule: "Tiles".into(),
             }],
         }],
     );
@@ -606,8 +616,8 @@ fn repeat_non_finite_total_rejected() {
         "R",
         vec![ShapeOp::Repeat {
             axis: Axis::X,
-            tile_sizes: vec![1.0],
-            rule: "Leaf".to_string(),
+            tile_sizes: vec![Expr::lit(1.0)],
+            rule: "Leaf".into(),
         }],
     );
     // Construct a scope with an Infinity X size, bypassing the normal API.
@@ -627,10 +637,10 @@ fn offset_nan_scope_size_rejected() {
     interp.add_rule(
         "R",
         vec![ShapeOp::Offset {
-            distance: -0.2,
+            distance: Expr::lit(-0.2),
             cases: vec![OffsetCase {
                 selector: OffsetSelector::Inside,
-                rule: "Leaf".to_string(),
+                rule: "Leaf".into(),
             }],
         }],
     );

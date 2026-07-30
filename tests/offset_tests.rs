@@ -4,6 +4,7 @@
 //! 1 Inside scope + 4 Border strips, and rejects out-of-range distances and
 //! non-finite inputs.
 
+use symbios_shape::expr::Expr;
 use symbios_shape::grammar::parse_ops;
 use symbios_shape::ops::{OffsetCase, OffsetSelector, ShapeOp};
 use symbios_shape::{Interpreter, Quat, Scope, ShapeError, Vec3};
@@ -16,7 +17,7 @@ fn face_scope() -> Scope {
 fn case(selector: OffsetSelector, rule: &str) -> OffsetCase {
     OffsetCase {
         selector,
-        rule: rule.to_string(),
+        rule: rule.into(),
     }
 }
 
@@ -25,7 +26,13 @@ fn run_offset(
     cases: Vec<OffsetCase>,
 ) -> Result<Vec<symbios_shape::model::Terminal>, ShapeError> {
     let mut interp = Interpreter::new();
-    interp.add_rule("R", vec![ShapeOp::Offset { distance, cases }]);
+    interp.add_rule(
+        "R",
+        vec![ShapeOp::Offset {
+            distance: Expr::lit(distance),
+            cases,
+        }],
+    );
     interp.derive(face_scope(), "R").map(|m| m.terminals)
 }
 
@@ -120,10 +127,17 @@ fn offset_zero_distance_rejected() {
 }
 
 #[test]
-fn offset_positive_distance_rejected() {
-    // Positive distance = outset; only inset (negative) is supported in v0.1.
+fn offset_positive_distance_is_an_outset() {
+    // Positive distance = outset (0.3): the Inside region grows 0.2 past
+    // every edge of the 4 × 3 face.
+    let model = run_offset(0.2, vec![case(OffsetSelector::Inside, "G")]).unwrap();
+    assert_eq!(model.len(), 1);
+    let t = &model[0];
+    assert!((t.scope.size.x - 4.4).abs() < 1e-9);
+    assert!((t.scope.size.y - 3.4).abs() < 1e-9);
+    // Zero stays rejected.
     assert!(matches!(
-        run_offset(0.2, vec![case(OffsetSelector::Inside, "G")]),
+        run_offset(0.0, vec![case(OffsetSelector::Inside, "G")]),
         Err(ShapeError::InvalidNumericValue)
     ));
 }
@@ -140,17 +154,19 @@ fn offset_inset_too_large_rejected() {
 
 #[test]
 fn offset_nan_distance_rejected() {
+    // Non-finite argument values are caught by expression evaluation (0.3).
     assert!(matches!(
         run_offset(f64::NAN, vec![case(OffsetSelector::Inside, "G")]),
-        Err(ShapeError::InvalidNumericValue)
+        Err(ShapeError::ExprEval(_))
     ));
 }
 
 #[test]
 fn offset_infinite_distance_rejected() {
+    // Non-finite argument values are caught by expression evaluation (0.3).
     assert!(matches!(
         run_offset(f64::INFINITY, vec![case(OffsetSelector::Inside, "G")]),
-        Err(ShapeError::InvalidNumericValue)
+        Err(ShapeError::ExprEval(_))
     ));
 }
 

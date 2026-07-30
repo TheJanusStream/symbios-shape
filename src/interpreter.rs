@@ -14,10 +14,12 @@ use rand_pcg::Pcg64;
 use serde::{Deserialize, Serialize};
 
 use crate::error::ShapeError;
+use crate::expr::{EvalCtx, Expr};
 use crate::model::{FaceProfile, Material, ShapeModel, Terminal, taper_to_profile};
 use crate::ops::{
-    AttachCase, AttachSelector, Axis, CompTarget, FaceSelector, OffsetCase, OffsetSelector,
-    RoofCase, RoofConfig, RoofFaceSelector, RoofType, ShapeOp, SplitSize, SplitSlot,
+    AttachCase, AttachSelector, Axis, CarveSelector, CompTarget, FaceSelector, OffsetCase,
+    OffsetSelector, RoofConfig, RoofFaceSelector, RoofType, ShapeOp, SplitEntry, SplitSize,
+    SplitSlot,
 };
 use crate::query::{
     register_scope_snap_planes, scope_obb_overlaps_terminal, snap_split_boundaries,
@@ -28,22 +30,25 @@ use crate::scope::{Quat, Scope, Vec3};
 const MAX_DEPTH: usize = 64;
 const MAX_QUEUE: usize = 100_000;
 const MAX_TERMINALS: usize = 100_000;
+/// Hard cap on the flattened child count of one `Split` (rhythm groups can
+/// multiply entries well past the parse-time slot cap).
+const MAX_SPLIT_CHILDREN: usize = 4096;
+/// Hard cap on points from a single `Scatter` op.
+const MAX_SCATTER_POINTS: usize = 1024;
 
-// ── Weighted rule variant ─────────────────────────────────────────────────────
-
-/// One alternative in a stochastic or deterministic rule.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct WeightedVariant {
-    /// Relative weight (need not sum to 1.0 across variants).
-    pub weight: f64,
-    pub ops: Vec<ShapeOp>,
-}
+// Rule variants (selector + ops) live in `crate::ops` as `RuleVariant`; the
+// interpreter re-exports them for downstream convenience.
+pub use crate::ops::{RuleVariant, VariantSelector};
 
 // ── Work queue item ───────────────────────────────────────────────────────────
 
 struct WorkItem {
     scope: Scope,
     rule: String,
+    /// Call-argument values, evaluated in the *calling* shape's context at
+    /// push time. Bound to the callee's declared parameter names when the
+    /// item is popped (see [`RuleDef::params`]).
+    args: Vec<f64>,
     depth: usize,
     /// Taper value set by `ShapeOp::Taper` within this rule invocation; propagated
     /// to the terminal. Branching ops (Split/Comp/Repeat) reset it to 0.0 for
@@ -54,19 +59,103 @@ struct WorkItem {
     face_profile_override: Option<FaceProfile>,
     /// Material set by `Mat("...")` ops; propagates to child scopes.
     material: Option<Material>,
+    /// Zero-based index of this shape within the most recent `Split` /
+    /// `Repeat` on its derivation path (`split.i` in expressions). Children
+    /// of non-split branching ops inherit the parent's value — CityEngine's
+    /// "last split wins" semantics.
+    split_i: usize,
+    /// Sibling count of that same `Split` / `Repeat` (`split.n`). `1` at the root.
+    split_n: usize,
+    /// Per-shape RNG seed state (see the module's per-shape streams notes).
+    rng_state: u64,
+    /// Occlusion label stamped by `Label("...")`; propagates like `material`.
+    label: Option<String>,
+}
+
+/// Evaluates one argument expression against the current shape's context.
+#[allow(clippy::too_many_arguments)]
+fn eval_expr(
+    e: &Expr,
+    scope: &Scope,
+    split_i: usize,
+    split_n: usize,
+    depth: usize,
+    params: &[(String, f64)],
+    globals: &HashMap<String, f64>,
+    rng: &mut Pcg64,
+) -> Result<f64, ShapeError> {
+    let mut ctx = EvalCtx {
+        scope_size: scope.size,
+        split_i: split_i as f64,
+        split_n: split_n as f64,
+        depth: depth as f64,
+        params,
+        globals,
+        rng,
+    };
+    e.eval(&mut ctx)
+}
+
+// ── Per-shape RNG streams ─────────────────────────────────────────────────────
+//
+// Every shape owns a seed state derived from its parent's state and its
+// ordinal among the parent's children (CityEngine's *seedian* model). All
+// stochastic behaviour for a shape — variant choice and `rand(..)` draws —
+// comes from a stream seeded with that state, so a derivation is a pure
+// function of `(grammar, root scope, interpreter seed)` regardless of queue
+// order, and localized edits re-roll only the affected subtree.
+
+/// SplitMix64 finalizer — cheap, well-distributed state mixing.
+fn splitmix64(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// The seed state for the `ordinal`-th child of a shape with `parent` state.
+fn fork_state(parent: u64, ordinal: u64) -> u64 {
+    splitmix64(parent ^ ordinal.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+}
+
+/// FNV-1a hash of a string — stable key hashing for `Pick`.
+fn fnv1a(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
 }
 
 // ── Split size resolution ─────────────────────────────────────────────────────
 
-/// Resolves `SplitSlot` sizes against `total_dim`, returning absolute sizes.
-fn resolve_split_sizes(slots: &[SplitSlot], total_dim: f64) -> Result<Vec<f64>, ShapeError> {
+/// A slot size whose expression has already been evaluated.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ResolvedSize {
+    Absolute(f64),
+    Relative(f64),
+    Floating(f64),
+}
+
+impl ResolvedSize {
+    fn value(self) -> f64 {
+        match self {
+            ResolvedSize::Absolute(v) | ResolvedSize::Relative(v) | ResolvedSize::Floating(v) => v,
+        }
+    }
+}
+
+/// Resolves evaluated slot sizes against `total_dim`, returning absolute sizes.
+fn resolve_split_sizes(slots: &[ResolvedSize], total_dim: f64) -> Result<Vec<f64>, ShapeError> {
     if slots.is_empty() {
         return Err(ShapeError::EmptySplit);
     }
     for slot in slots {
-        if !slot.size.is_valid() {
-            return match &slot.size {
-                SplitSize::Floating(v) => Err(ShapeError::InvalidFloatingSize(*v)),
+        let v = slot.value();
+        if !v.is_finite() || v <= 0.0 {
+            return match slot {
+                ResolvedSize::Floating(v) => Err(ShapeError::InvalidFloatingSize(*v)),
                 _ => Err(ShapeError::InvalidNumericValue),
             };
         }
@@ -77,17 +166,17 @@ fn resolve_split_sizes(slots: &[SplitSlot], total_dim: f64) -> Result<Vec<f64>, 
     let mut float_weight_total = 0.0_f64;
 
     for slot in slots {
-        match slot.size {
-            SplitSize::Absolute(v) => {
+        match *slot {
+            ResolvedSize::Absolute(v) => {
                 fixed.push(Some(v));
                 used += v;
             }
-            SplitSize::Relative(t) => {
+            ResolvedSize::Relative(t) => {
                 let s = total_dim * t;
                 fixed.push(Some(s));
                 used += s;
             }
-            SplitSize::Floating(w) => {
+            ResolvedSize::Floating(w) => {
                 fixed.push(None);
                 float_weight_total += w;
             }
@@ -115,8 +204,8 @@ fn resolve_split_sizes(slots: &[SplitSlot], total_dim: f64) -> Result<Vec<f64>, 
         match fixed[i] {
             Some(v) => result.push(v),
             None => {
-                let w = match slot.size {
-                    SplitSize::Floating(w) => w,
+                let w = match *slot {
+                    ResolvedSize::Floating(w) => w,
                     _ => unreachable!(),
                 };
                 if float_weight_total <= 0.0 {
@@ -230,29 +319,24 @@ fn face_descs(scope_size: Vec3) -> [(FaceSelector, Vec3, Vec3, Quat); 6] {
 }
 
 /// Finds the rule to apply to a face given a list of `CompFaceCase`s.
-fn find_face_rule(selector: FaceSelector, cases: &[crate::ops::CompFaceCase]) -> Option<&str> {
-    for case in cases {
-        if case.selector == selector {
-            return Some(&case.rule);
-        }
+fn find_face_rule(
+    selector: FaceSelector,
+    cases: &[crate::ops::CompFaceCase],
+) -> Option<&crate::ops::RuleCall> {
+    if let Some(case) = cases.iter().find(|c| c.selector == selector) {
+        return Some(&case.rule);
     }
     let is_side = matches!(
         selector,
         FaceSelector::Front | FaceSelector::Back | FaceSelector::Left | FaceSelector::Right
     );
-    if is_side {
-        for case in cases {
-            if case.selector == FaceSelector::Side {
-                return Some(&case.rule);
-            }
-        }
+    if is_side && let Some(case) = cases.iter().find(|c| c.selector == FaceSelector::Side) {
+        return Some(&case.rule);
     }
-    for case in cases {
-        if case.selector == FaceSelector::All {
-            return Some(&case.rule);
-        }
-    }
-    None
+    cases
+        .iter()
+        .find(|c| c.selector == FaceSelector::All)
+        .map(|c| &c.rule)
 }
 
 /// Returns the local-space unit vector for the given axis.
@@ -265,48 +349,130 @@ fn axis_vec(axis: Axis) -> Vec3 {
 }
 
 /// Rule look-up for `Offset` cases.
-fn find_offset_rule(selector: OffsetSelector, cases: &[OffsetCase]) -> Option<&str> {
-    for c in cases {
-        if c.selector == selector {
-            return Some(&c.rule);
-        }
-    }
-    for c in cases {
-        if c.selector == OffsetSelector::All {
-            return Some(&c.rule);
-        }
-    }
-    None
+fn find_offset_rule(
+    selector: OffsetSelector,
+    cases: &[OffsetCase],
+) -> Option<&crate::ops::RuleCall> {
+    cases
+        .iter()
+        .find(|c| c.selector == selector)
+        .or_else(|| cases.iter().find(|c| c.selector == OffsetSelector::All))
+        .map(|c| &c.rule)
 }
 
-/// Rule look-up for `Roof` cases.
-fn find_roof_rule(selector: RoofFaceSelector, cases: &[RoofCase]) -> Option<&str> {
-    for c in cases {
-        if c.selector == selector {
-            return Some(&c.rule);
-        }
+/// A roof case whose call arguments were evaluated in the parent shape's
+/// context before roof construction (apply_roof has no evaluation context).
+pub(crate) struct ResolvedRoofCase {
+    selector: RoofFaceSelector,
+    name: String,
+    args: Vec<f64>,
+}
+
+/// Rule look-up for `Roof` cases (argument values pre-evaluated).
+fn find_roof_rule(
+    selector: RoofFaceSelector,
+    cases: &[ResolvedRoofCase],
+) -> Option<&ResolvedRoofCase> {
+    cases
+        .iter()
+        .find(|c| c.selector == selector)
+        .or_else(|| cases.iter().find(|c| c.selector == RoofFaceSelector::All))
+}
+
+/// Edge descriptions of an OBB or face scope: `(class, origin, direction,
+/// length)` in scope-local coordinates. Volumes yield 12 edges (4 vertical +
+/// two 4-edge horizontal rings); face scopes (`size.z == 0`) yield their 4
+/// boundary edges.
+fn edge_descs(size: Vec3) -> Vec<(crate::ops::EdgeSelector, Vec3, Vec3, f64)> {
+    use crate::ops::EdgeSelector as E;
+    let (sx, sy, sz) = (size.x, size.y, size.z);
+    if sz.abs() < 1e-9 && sy.abs() > 1e-9 {
+        // Face scope: 4 boundary edges in the XY plane.
+        return vec![
+            (E::Bottom, Vec3::new(0.0, 0.0, 0.0), Vec3::X, sx),
+            (E::Top, Vec3::new(0.0, sy, 0.0), Vec3::X, sx),
+            (E::Vertical, Vec3::new(0.0, 0.0, 0.0), Vec3::Y, sy),
+            (E::Vertical, Vec3::new(sx, 0.0, 0.0), Vec3::Y, sy),
+        ];
     }
-    for c in cases {
-        if c.selector == RoofFaceSelector::All {
-            return Some(&c.rule);
-        }
+    let mut v = Vec::with_capacity(12);
+    // 4 vertical corner posts.
+    for (cx, cz) in [(0.0, 0.0), (sx, 0.0), (sx, sz), (0.0, sz)] {
+        v.push((E::Vertical, Vec3::new(cx, 0.0, cz), Vec3::Y, sy));
     }
-    None
+    // Horizontal rings at y = 0 (Bottom) and y = sy (Top).
+    for (class, y) in [(E::Bottom, 0.0), (E::Top, sy)] {
+        v.push((class, Vec3::new(0.0, y, 0.0), Vec3::X, sx));
+        v.push((class, Vec3::new(0.0, y, sz), Vec3::X, sx));
+        v.push((class, Vec3::new(0.0, y, 0.0), Vec3::Z, sz));
+        v.push((class, Vec3::new(sx, y, 0.0), Vec3::Z, sz));
+    }
+    v
+}
+
+/// Rule look-up for `Comp(Edges)` cases: exact class first, then
+/// `Horizontal` for the top/bottom rings, then `All`.
+fn find_edge_rule(
+    class: crate::ops::EdgeSelector,
+    cases: &[crate::ops::CompEdgeCase],
+) -> Option<&crate::ops::RuleCall> {
+    use crate::ops::EdgeSelector as E;
+    if let Some(c) = cases.iter().find(|c| c.selector == class) {
+        return Some(&c.rule);
+    }
+    if matches!(class, E::Top | E::Bottom)
+        && let Some(c) = cases.iter().find(|c| c.selector == E::Horizontal)
+    {
+        return Some(&c.rule);
+    }
+    cases.iter().find(|c| c.selector == E::All).map(|c| &c.rule)
+}
+
+/// Rule look-up for `ShapeL` / `ShapeU` cases.
+fn find_carve_rule(
+    selector: crate::ops::CarveSelector,
+    cases: &[crate::ops::CarveCase],
+) -> Option<&crate::ops::CarveCase> {
+    cases.iter().find(|c| c.selector == selector).or_else(|| {
+        cases
+            .iter()
+            .find(|c| c.selector == crate::ops::CarveSelector::All)
+    })
+}
+
+/// Mirrors a 2-D face profile across its vertical centre line.
+fn mirror_profile(p: &FaceProfile) -> FaceProfile {
+    match p {
+        FaceProfile::Rectangle => FaceProfile::Rectangle,
+        FaceProfile::Taper(t) => FaceProfile::Taper(*t),
+        FaceProfile::Triangle { peak_offset } => FaceProfile::Triangle {
+            peak_offset: 1.0 - peak_offset,
+        },
+        FaceProfile::Trapezoid {
+            top_width,
+            offset_x,
+        } => FaceProfile::Trapezoid {
+            top_width: *top_width,
+            offset_x: 1.0 - top_width - offset_x,
+        },
+        FaceProfile::Polygon(pts) => FaceProfile::Polygon(
+            pts.iter()
+                .map(|v| glam::DVec2::new(1.0 - v.x, v.y))
+                .collect(),
+        ),
+    }
 }
 
 /// Rule look-up for `Attach` cases.
-fn find_attach_rule(selector: AttachSelector, cases: &[AttachCase]) -> Option<&str> {
-    for c in cases {
-        if c.selector == selector {
-            return Some(&c.rule);
-        }
-    }
-    for c in cases {
-        if c.selector == AttachSelector::All {
-            return Some(&c.rule);
-        }
-    }
-    None
+fn find_attach_rule(
+    selector: AttachSelector,
+    cases: &[AttachCase],
+) -> Option<&crate::ops::RuleCall> {
+    cases
+        .iter()
+        .find(|c| c.selector == selector)
+        .or_else(|| cases.iter().find(|c| c.selector == AttachSelector::All))
+        .map(|c| &c.rule)
 }
 
 /// Rotations for the four cardinal slope directions used by `Roof`.
@@ -377,13 +543,18 @@ fn slope_to_wall_rot(slope_rot: Quat) -> Option<Quat> {
 #[allow(clippy::too_many_arguments)]
 fn apply_roof(
     config: &RoofConfig,
-    cases: &[RoofCase],
+    cases: &[ResolvedRoofCase],
     scope: &Scope,
     depth: usize,
     material: &Option<Material>,
     queue: &mut VecDeque<WorkItem>,
     model: &mut ShapeModel,
     max_terminals: usize,
+    split_i: usize,
+    split_n: usize,
+    rng_state: u64,
+    ridge_axis: Option<Axis>,
+    label: &Option<String>,
 ) -> Result<(), ShapeError> {
     if !config.pitch.is_finite() || config.pitch <= 0.0 || config.pitch >= 90.0 {
         return Err(ShapeError::InvalidRoofAngle(config.pitch));
@@ -394,6 +565,14 @@ fn apply_roof(
 
     let sx = scope.size.x;
     let sz = scope.size.z;
+    // Ridge orientation: honoured by the gable family (Gable/OpenGable/
+    // BoxGable), Gambrel, Saltbox, Jerkinhead and DutchGable; the hip family
+    // derives its ridge from the footprint and ignores the override.
+    let ridge_x = match ridge_axis {
+        Some(Axis::X) => true,
+        Some(_) => false,
+        None => sx >= sz,
+    };
     let o = config.overhang;
     let alpha = config.pitch.to_radians();
     let cos_a = alpha.cos();
@@ -437,6 +616,15 @@ fn apply_roof(
                     RoofFaceSelector::Slope,
                     FaceProfile::Rectangle,
                 ),
+                // The high back wall under the raised eave — the glazed
+                // "northlight" face of a sawtooth factory roof.
+                (
+                    Vec3::new(0.0, 0.0, sz),
+                    Vec3::new(sx, shed_h, 0.0),
+                    Quat::IDENTITY,
+                    RoofFaceSelector::Back,
+                    FaceProfile::Rectangle,
+                ),
                 (
                     Vec3::new(0.0, 0.0, 0.0),
                     Vec3::new(sz, shed_h, 0.0),
@@ -456,13 +644,13 @@ fn apply_roof(
 
         // ── Gable / OpenGable / BoxGable ──────────────────────────────────────
         RoofType::Gable | RoofType::OpenGable | RoofType::BoxGable => {
-            let (slope_len, eave_len, ridge_h) = if sx >= sz {
+            let (slope_len, eave_len, ridge_h) = if ridge_x {
                 ((sz / 2.0 + o) / cos_a, sx + 2.0 * o, (sz / 2.0) * tan_a)
             } else {
                 ((sx / 2.0 + o) / cos_a, sz + 2.0 * o, (sx / 2.0) * tan_a)
             };
 
-            let mut panels = if sx >= sz {
+            let mut panels = if ridge_x {
                 vec![
                     (
                         Vec3::new(sx + o, y_anchor, -o),
@@ -505,7 +693,7 @@ fn apply_roof(
                     FaceProfile::Triangle { peak_offset: 0.5 }
                 };
 
-                if sx >= sz {
+                if ridge_x {
                     panels.extend(vec![
                         (
                             Vec3::new(0.0, 0.0, 0.0),
@@ -700,7 +888,7 @@ fn apply_roof(
             let tier = config.tier_height_or(0.5).clamp(0.01, 0.99);
             let (ufr, ubr, ulr, urr) = roof_slope_rotations(alpha2);
 
-            if sx >= sz {
+            if ridge_x {
                 let run_z = sz / 2.0 + o;
                 let break_run = (tier * run_z).clamp(o, run_z - 1e-3);
                 let h_break = break_run * tan_a;
@@ -1008,7 +1196,7 @@ fn apply_roof(
         // Asymmetric Gable: ridge offset from front by `ridge_offset` fraction of depth.
         // Front slope is steeper (pitch = alpha); back slope angle derived from h and depth.
         RoofType::Saltbox => {
-            let (orient_z, _width, depth) = if sx >= sz {
+            let (orient_z, _width, depth) = if ridge_x {
                 (true, sx, sz)
             } else {
                 (false, sz, sx)
@@ -1110,7 +1298,7 @@ fn apply_roof(
         // fill the clipped gable-end corners.
         RoofType::Jerkinhead => {
             let tier = config.tier_height_or(0.25).clamp(0.01, 0.99);
-            let orient_z = sx >= sz;
+            let orient_z = ridge_x;
             let (width, depth) = if orient_z { (sx, sz) } else { (sz, sx) };
 
             let max_clip = (width / 2.0 + o).min(depth / 2.0);
@@ -1249,7 +1437,7 @@ fn apply_roof(
         // `tier_height` controls the fraction of the horizontal run used for the lower Hip portion.
         RoofType::DutchGable => {
             let tier = config.tier_height_or(0.7).clamp(0.01, 0.99);
-            let orient_z = sx >= sz;
+            let orient_z = ridge_x;
             let (width, depth) = if orient_z { (sx, sz) } else { (sz, sx) };
 
             let max_run = width.min(depth) / 2.0 + o;
@@ -1456,6 +1644,7 @@ fn apply_roof(
     if queue.len() + panels.len() > MAX_QUEUE {
         return Err(ShapeError::CapacityOverflow);
     }
+    let mut child_ordinal: u64 = 0;
     for (local_off, face_size, rot_delta, selector, profile) in panels {
         let Some(rule) = find_roof_rule(selector, cases) else {
             continue;
@@ -1473,12 +1662,18 @@ fn apply_roof(
         }
         queue.push_back(WorkItem {
             scope: face_scope,
-            rule: rule.to_string(),
+            rule: rule.name.clone(),
+            args: rule.args.clone(),
             depth: depth + 1,
             taper: 0.0,
             face_profile_override: Some(profile),
             material: material.clone(),
+            split_i,
+            split_n,
+            rng_state: fork_state(rng_state, child_ordinal),
+            label: label.clone(),
         });
+        child_ordinal += 1;
     }
 
     Ok(())
@@ -1486,24 +1681,70 @@ fn apply_roof(
 
 // ── Stochastic selection ──────────────────────────────────────────────────────
 
-fn select_variant<'a>(variants: &'a [WeightedVariant], rng: &mut Pcg64) -> &'a [ShapeOp] {
+/// Selects a variant: weighted rules draw from the shape's stream; guarded
+/// rules evaluate `when` conditions top-down in the shape's context and take
+/// the first true guard (or the trailing `else`). A guarded rule with no
+/// matching guard and no `else` selects nothing — the shape vanishes, the
+/// same semantics as an empty successor.
+#[allow(clippy::too_many_arguments)]
+fn select_variant<'a>(
+    variants: &'a [RuleVariant],
+    scope: &Scope,
+    split_i: usize,
+    split_n: usize,
+    depth: usize,
+    params: &[(String, f64)],
+    globals: &HashMap<String, f64>,
+    rng: &mut Pcg64,
+) -> Result<&'a [ShapeOp], ShapeError> {
     if variants.is_empty() {
-        return &[];
+        return Ok(&[]);
+    }
+    let guarded = variants
+        .iter()
+        .any(|v| matches!(v.selector, VariantSelector::When(_) | VariantSelector::Else));
+    if guarded {
+        for v in variants {
+            match &v.selector {
+                VariantSelector::When(cond) => {
+                    let hit =
+                        eval_expr(cond, scope, split_i, split_n, depth, params, globals, rng)?;
+                    if hit != 0.0 {
+                        return Ok(&v.ops);
+                    }
+                }
+                VariantSelector::Else => return Ok(&v.ops),
+                VariantSelector::Weight(_) => {
+                    return Err(ShapeError::ParseError(
+                        "rule mixes weighted and guarded variants".to_string(),
+                    ));
+                }
+            }
+        }
+        return Ok(&[]);
     }
     if variants.len() == 1 {
-        return &variants[0].ops;
+        return Ok(&variants[0].ops);
     }
-    let total: f64 = variants.iter().map(|v| v.weight).sum();
+    let total: f64 = variants
+        .iter()
+        .map(|v| match v.selector {
+            VariantSelector::Weight(w) => w,
+            _ => 0.0,
+        })
+        .sum();
     use rand::Rng;
     let r: f64 = rng.random::<f64>() * total;
     let mut acc = 0.0;
     for v in variants {
-        acc += v.weight;
-        if r < acc {
-            return &v.ops;
+        if let VariantSelector::Weight(w) = v.selector {
+            acc += w;
+            if r < acc {
+                return Ok(&v.ops);
+            }
         }
     }
-    &variants.last().unwrap().ops
+    Ok(&variants.last().unwrap().ops)
 }
 
 // ── Interpreter ───────────────────────────────────────────────────────────────
@@ -1516,8 +1757,30 @@ fn select_variant<'a>(variants: &'a [WeightedVariant], rng: &mut Pcg64) -> &'a [
 ///
 /// Stochastic rules with multiple weighted variants use the engine's `seed` for
 /// reproducible randomness — the same seed always yields the same building.
+/// A registered rule: declared parameter names plus its weighted variants.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct RuleDef {
+    /// Parameter names bound to call-argument values at invocation. Empty
+    /// for parameterless rules.
+    pub params: Vec<String>,
+    pub variants: Vec<RuleVariant>,
+}
+
 pub struct Interpreter {
-    rules: HashMap<String, Vec<WeightedVariant>>,
+    rules: HashMap<String, RuleDef>,
+    /// Host-set attribute overrides (`set_attr`) — the strongest external
+    /// knob, applied over declarations and styles.
+    attrs: HashMap<String, f64>,
+    /// `const Name = value` declarations (not externally overridable).
+    consts: HashMap<String, f64>,
+    /// `attr Name = value` declaration defaults (overridable by style and
+    /// host, in that order).
+    attr_defaults: HashMap<String, f64>,
+    /// Named attr-override sets (`style` declarations), flattened over
+    /// their `extends` base at registration time.
+    styles: HashMap<String, Vec<(String, f64)>>,
+    /// The style selected via `set_style`, applied at derivation.
+    active_style: Option<String>,
     /// Hard cap on rule-derivation recursion depth. Defaults to `MAX_DEPTH`
     /// (64). Exceeding it returns `ShapeError::DepthLimitExceeded`.
     pub max_depth: usize,
@@ -1541,29 +1804,244 @@ impl Interpreter {
     pub fn new() -> Self {
         Self {
             rules: HashMap::new(),
+            attrs: HashMap::new(),
+            consts: HashMap::new(),
+            attr_defaults: HashMap::new(),
+            styles: HashMap::new(),
+            active_style: None,
             max_depth: MAX_DEPTH,
             max_terminals: MAX_TERMINALS,
             seed: 0,
         }
     }
 
-    /// Returns a reference to the full rule table (rule name → weighted variants).
-    pub fn rules(&self) -> &HashMap<String, Vec<WeightedVariant>> {
+    /// Registers one parsed grammar statement — rule, `attr`, `const`, or
+    /// `style`. The one-stop text loading path:
+    ///
+    /// ```
+    /// use symbios_shape::Interpreter;
+    /// use symbios_shape::grammar::parse_statement;
+    /// let mut interp = Interpreter::new();
+    /// for line in ["attr Floors = 3", r#"Lot --> Extrude(Floors * 3.2) I("Mass")"#] {
+    ///     interp.add_statement(parse_statement(line).unwrap()).unwrap();
+    /// }
+    /// ```
+    pub fn add_statement(&mut self, stmt: crate::grammar::Statement) -> Result<(), ShapeError> {
+        use crate::grammar::Statement;
+        match stmt {
+            Statement::Rule(rule) => self.add_grammar_rule(rule),
+            Statement::Attr { name, value } => {
+                self.attr_defaults.insert(name, value);
+                Ok(())
+            }
+            Statement::Const { name, value } => {
+                self.consts.insert(name, value);
+                Ok(())
+            }
+            Statement::Style {
+                name,
+                extends,
+                overrides,
+            } => {
+                let mut flat = match extends {
+                    Some(base) => self.styles.get(&base).cloned().ok_or_else(|| {
+                        ShapeError::ParseError(format!(
+                            "style `{name}` extends unknown style `{base}`"
+                        ))
+                    })?,
+                    None => Vec::new(),
+                };
+                flat.extend(overrides);
+                self.styles.insert(name, flat);
+                Ok(())
+            }
+        }
+    }
+
+    /// Selects a declared style; its attr overrides apply at derivation
+    /// (below host `set_attr` overrides, above `attr` defaults).
+    pub fn set_style(&mut self, name: impl Into<String>) -> Result<(), ShapeError> {
+        let name = name.into();
+        if !self.styles.contains_key(&name) {
+            return Err(ShapeError::ParseError(format!("unknown style `{name}`")));
+        }
+        self.active_style = Some(name);
+        Ok(())
+    }
+
+    /// Clears any active style.
+    pub fn clear_style(&mut self) {
+        self.active_style = None;
+    }
+
+    /// The effective expression-visible name table for a derivation:
+    /// consts, then `attr` defaults, then the active style's overrides,
+    /// then host `set_attr` values — later layers win.
+    fn effective_globals(&self) -> HashMap<String, f64> {
+        let mut g = self.consts.clone();
+        for (k, v) in &self.attr_defaults {
+            g.insert(k.clone(), *v);
+        }
+        if let Some(style) = &self.active_style
+            && let Some(overrides) = self.styles.get(style)
+        {
+            for (k, v) in overrides {
+                g.insert(k.clone(), *v);
+            }
+        }
+        for (k, v) in &self.attrs {
+            g.insert(k.clone(), *v);
+        }
+        g
+    }
+
+    /// Returns a reference to the full rule table (rule name → definition).
+    pub fn rules(&self) -> &HashMap<String, RuleDef> {
         &self.rules
     }
 
+    /// Sets a named attribute readable from grammar expressions. The host's
+    /// override channel: call before `derive` to parameterize a grammar from
+    /// outside (per-lot floor counts, prosperity knobs, …).
+    pub fn set_attr(&mut self, name: impl Into<String>, value: f64) {
+        self.attrs.insert(name.into(), value);
+    }
+
+    /// Returns the attribute table (host overrides + grammar declarations).
+    pub fn attrs(&self) -> &HashMap<String, f64> {
+        &self.attrs
+    }
+
     /// Directly inserts a pre-built variant list for `name`, bypassing weight validation.
+    /// The rule's declared parameters are preserved when it already exists.
     ///
     /// Intended for restoring snapshots produced by
     /// [`crate::genetics::ShapeGenotype::to_interpreter`].
-    pub fn set_variants(&mut self, name: impl Into<String>, variants: Vec<WeightedVariant>) {
-        self.rules.insert(name.into(), variants);
+    pub fn set_variants(&mut self, name: impl Into<String>, variants: Vec<RuleVariant>) {
+        let name = name.into();
+        let params = self
+            .rules
+            .get(&name)
+            .map(|def| def.params.clone())
+            .unwrap_or_default();
+        self.rules.insert(name, RuleDef { params, variants });
     }
 
     /// Registers a deterministic production rule.
     pub fn add_rule(&mut self, name: impl Into<String>, ops: Vec<ShapeOp>) {
-        self.rules
-            .insert(name.into(), vec![WeightedVariant { weight: 1.0, ops }]);
+        self.rules.insert(
+            name.into(),
+            RuleDef {
+                params: Vec::new(),
+                variants: vec![RuleVariant::weighted(1.0, ops)],
+            },
+        );
+    }
+
+    /// Registers a rule parsed from grammar text — parameters, weighted or
+    /// guarded variants and all. The one-stop registration path for
+    /// text-driven hosts.
+    pub fn add_grammar_rule(
+        &mut self,
+        rule: crate::grammar::GrammarRule,
+    ) -> Result<(), ShapeError> {
+        if rule.name == "NIL" {
+            return Err(ShapeError::ParseError(
+                "`NIL` is reserved and cannot be defined as a rule".to_string(),
+            ));
+        }
+        self.add_rule_variants(rule.name, rule.params, rule.variants)
+    }
+
+    /// Registers a rule from pre-built variants, validating selector shape:
+    /// all-weighted, or `when(..)` guards with at most one trailing `else`.
+    pub fn add_rule_variants(
+        &mut self,
+        name: impl Into<String>,
+        params: Vec<String>,
+        variants: Vec<RuleVariant>,
+    ) -> Result<(), ShapeError> {
+        if params.len() > crate::grammar::MAX_RULE_ARGS {
+            return Err(ShapeError::ParseError(format!(
+                "rule declares {} parameters (max {})",
+                params.len(),
+                crate::grammar::MAX_RULE_ARGS
+            )));
+        }
+        for (i, p) in params.iter().enumerate() {
+            if params[..i].contains(p) {
+                return Err(ShapeError::ParseError(format!(
+                    "duplicate rule parameter name: {p}"
+                )));
+            }
+        }
+        let n_weight = variants
+            .iter()
+            .filter(|v| matches!(v.selector, VariantSelector::Weight(_)))
+            .count();
+        let n_guard = variants.len() - n_weight;
+        if n_weight > 0 && n_guard > 0 {
+            return Err(ShapeError::ParseError(
+                "rule mixes weighted and guarded variants".to_string(),
+            ));
+        }
+        for (i, v) in variants.iter().enumerate() {
+            match &v.selector {
+                VariantSelector::Weight(w) => {
+                    if !w.is_finite() || *w < 0.0 {
+                        return Err(ShapeError::InvalidNumericValue);
+                    }
+                }
+                VariantSelector::Else => {
+                    if i + 1 != variants.len() {
+                        return Err(ShapeError::ParseError(
+                            "`else:` must be the last variant".to_string(),
+                        ));
+                    }
+                }
+                VariantSelector::When(_) => {}
+            }
+        }
+        self.rules.insert(name.into(), RuleDef { params, variants });
+        Ok(())
+    }
+
+    /// Registers a rule with declared parameter names and weighted variants —
+    /// the full-fidelity registration path for parameterized rules.
+    ///
+    /// Returns `Err(InvalidNumericValue)` for bad weights and
+    /// `Err(ParseError)` for duplicate or over-long parameter lists.
+    pub fn add_rule_def(
+        &mut self,
+        name: impl Into<String>,
+        params: Vec<String>,
+        variants: Vec<(f64, Vec<ShapeOp>)>,
+    ) -> Result<(), ShapeError> {
+        if params.len() > crate::grammar::MAX_RULE_ARGS {
+            return Err(ShapeError::ParseError(format!(
+                "rule declares {} parameters (max {})",
+                params.len(),
+                crate::grammar::MAX_RULE_ARGS
+            )));
+        }
+        for (i, p) in params.iter().enumerate() {
+            if params[..i].contains(p) {
+                return Err(ShapeError::ParseError(format!(
+                    "duplicate rule parameter name: {p}"
+                )));
+            }
+        }
+        for (weight, _) in &variants {
+            if !weight.is_finite() || *weight < 0.0 {
+                return Err(ShapeError::InvalidNumericValue);
+            }
+        }
+        let variants = variants
+            .into_iter()
+            .map(|(weight, ops)| RuleVariant::weighted(weight, ops))
+            .collect();
+        self.rules.insert(name.into(), RuleDef { params, variants });
+        Ok(())
     }
 
     /// Registers a stochastic rule with multiple weighted alternatives.
@@ -1584,9 +2062,15 @@ impl Interpreter {
         }
         let wvs = variants
             .into_iter()
-            .map(|(weight, ops)| WeightedVariant { weight, ops })
+            .map(|(weight, ops)| RuleVariant::weighted(weight, ops))
             .collect();
-        self.rules.insert(name.into(), wvs);
+        self.rules.insert(
+            name.into(),
+            RuleDef {
+                params: Vec::new(),
+                variants: wvs,
+            },
+        );
         Ok(())
     }
 
@@ -1610,15 +2094,20 @@ impl Interpreter {
 
         let mut model = ShapeModel::new();
         let mut queue: VecDeque<WorkItem> = VecDeque::new();
-        let mut rng = Pcg64::seed_from_u64(self.seed);
+        let globals = self.effective_globals();
 
         queue.push_back(WorkItem {
             scope: root_scope,
             rule: root_rule.into(),
+            args: Vec::new(),
             depth: 0,
             taper: 0.0,
             face_profile_override: None,
             material: None,
+            split_i: 0,
+            split_n: 1,
+            rng_state: splitmix64(self.seed),
+            label: None,
         });
 
         while let Some(item) = queue.pop_front() {
@@ -1629,8 +2118,18 @@ impl Interpreter {
                 return Err(ShapeError::DepthLimitExceeded(self.max_depth));
             }
 
-            let ops = match self.rules.get(&item.rule) {
-                Some(variants) => select_variant(variants, &mut rng),
+            // `NIL` is the reserved vanish rule: the shape is dropped without
+            // emitting a terminal. Usable in any successor position,
+            // including split slots (`0.4: NIL`) and stochastic variants.
+            if item.rule == "NIL" {
+                continue;
+            }
+
+            // One stream per shape: variant choice and every rand() draw in
+            // this rule body pull from it in body order.
+            let mut item_rng = Pcg64::seed_from_u64(item.rng_state);
+            let def = match self.rules.get(&item.rule) {
+                Some(def) => def,
                 None => {
                     // Unknown rule → implicit I(rule_name) terminal.
                     if model.len() >= self.max_terminals {
@@ -1639,23 +2138,55 @@ impl Interpreter {
                     let profile = item
                         .face_profile_override
                         .unwrap_or_else(|| taper_to_profile(item.taper));
-                    model.push(Terminal::new_profiled(
-                        item.scope,
-                        &item.rule,
-                        profile,
-                        item.material,
-                    ));
+                    let mut terminal =
+                        Terminal::new_profiled(item.scope, &item.rule, profile, item.material);
+                    terminal.label = item.label;
+                    model.push(terminal);
                     continue;
                 }
             };
+
+            // Bind call-argument values to the callee's declared parameters.
+            if def.params.len() != item.args.len() {
+                return Err(ShapeError::ArityMismatch(format!(
+                    "rule `{}` expects {} argument(s), got {}",
+                    item.rule,
+                    def.params.len(),
+                    item.args.len()
+                )));
+            }
+            let params: Vec<(String, f64)> = def
+                .params
+                .iter()
+                .cloned()
+                .zip(item.args.iter().copied())
+                .collect();
+
+            let ops = select_variant(
+                &def.variants,
+                &item.scope,
+                item.split_i,
+                item.split_n,
+                item.depth,
+                &params,
+                &globals,
+                &mut item_rng,
+            )?;
 
             self.apply_ops(
                 item.scope,
                 item.taper,
                 item.face_profile_override,
                 item.material,
+                item.label.clone(),
                 ops,
                 item.depth,
+                &params,
+                item.split_i,
+                item.split_n,
+                item.rng_state,
+                &globals,
+                &mut item_rng,
                 &mut queue,
                 &mut model,
             )?;
@@ -1670,27 +2201,70 @@ impl Interpreter {
     /// The first branching op (`Split`, `Comp`, `Repeat`) or terminal op
     /// (`I`, `Rule`) ends the sequence by pushing new work items.
     #[allow(clippy::too_many_arguments)]
+    // The child-ordinal counter's final increment before an arm returns is
+    // intentionally unread (see the fork! macro).
+    #[allow(unused_assignments)]
     fn apply_ops(
         &self,
         initial_scope: Scope,
         initial_taper: f64,
         initial_face_profile: Option<FaceProfile>,
         initial_material: Option<Material>,
+        initial_label: Option<String>,
         ops: &[ShapeOp],
         depth: usize,
+        params: &[(String, f64)],
+        split_i: usize,
+        split_n: usize,
+        rng_state: u64,
+        globals: &HashMap<String, f64>,
+        rng: &mut Pcg64,
         queue: &mut VecDeque<WorkItem>,
         model: &mut ShapeModel,
     ) -> Result<(), ShapeError> {
         let mut scope = initial_scope;
+        // Rule-entry scope, kept for `Center` (recentre within entry bounds).
+        let entry_scope = initial_scope;
         let mut taper = initial_taper;
         let mut face_profile = initial_face_profile;
         let mut material = initial_material;
+        let mut label = initial_label;
+
+        // Evaluates one argument expression in the current shape's context.
+        // A macro (not a closure) so it can borrow `scope` and `rng` afresh
+        // at each use site while both are also mutated between uses.
+        macro_rules! ev {
+            ($e:expr) => {
+                eval_expr($e, &scope, split_i, split_n, depth, params, globals, rng)?
+            };
+        }
+        // Sequential child seed states: at most one branching op runs per
+        // body, so ordinals are stable push-order indices within it.
+        let mut child_ordinal: u64 = 0;
+        macro_rules! fork {
+            () => {{
+                let s = fork_state(rng_state, child_ordinal);
+                child_ordinal += 1;
+                s
+            }};
+        }
+        // Evaluates a `RuleCall`'s argument list into values.
+        macro_rules! ev_args {
+            ($call:expr) => {{
+                let mut argv = Vec::with_capacity($call.args.len());
+                for a in &$call.args {
+                    argv.push(ev!(a));
+                }
+                argv
+            }};
+        }
 
         for op in ops {
             match op {
                 // ── Transformations ───────────────────────────────────────
                 ShapeOp::Extrude(h) => {
-                    if !h.is_finite() || *h <= 0.0 {
+                    let h = ev!(h);
+                    if h <= 0.0 {
                         return Err(ShapeError::InvalidNumericValue);
                     }
                     // Face scopes from Comp(Faces) have size.z == 0 (the outward-normal
@@ -1699,38 +2273,32 @@ impl Interpreter {
                     // collapse the height by overwriting size.y.
                     // Footprint scopes have size.y == 0; Extrude gives them their height.
                     if scope.size.z.abs() < 1e-9 && scope.size.y.abs() > 1e-9 {
-                        scope.size.z = *h;
+                        scope.size.z = h;
                     } else {
-                        scope.size.y = *h;
+                        scope.size.y = h;
                     }
                 }
 
                 ShapeOp::Taper(amount) => {
-                    if !amount.is_finite() {
-                        return Err(ShapeError::InvalidNumericValue);
-                    }
-                    taper = amount.clamp(0.0, 1.0);
+                    taper = ev!(amount).clamp(0.0, 1.0);
                 }
 
-                ShapeOp::Rotate(q) => {
-                    if !q.is_finite() {
-                        return Err(ShapeError::InvalidNumericValue);
-                    }
+                ShapeOp::Rotate([w, x, y, z]) => {
+                    let (w, x, y, z) = (ev!(w), ev!(x), ev!(y), ev!(z));
                     // Reject degenerate (near-zero) quaternions that cannot represent a
                     // rotation. Normalize non-unit inputs so that glam's fast-path
                     // `rotation * vec` (which assumes a unit quaternion) is correct.
-                    let len_sq = q.length_squared();
+                    let len_sq = w * w + x * x + y * y + z * z;
                     if !len_sq.is_finite() || len_sq < 1e-12 {
                         return Err(ShapeError::InvalidNumericValue);
                     }
+                    let q = Quat::from_xyzw(x, y, z, w);
                     scope.rotation = (scope.rotation * q.normalize()).normalize();
                 }
 
-                ShapeOp::Translate(v) => {
-                    if !v.is_finite() {
-                        return Err(ShapeError::InvalidNumericValue);
-                    }
-                    scope.position += scope.rotation * *v;
+                ShapeOp::Translate([x, y, z]) => {
+                    let v = Vec3::new(ev!(x), ev!(y), ev!(z));
+                    scope.position += scope.rotation * v;
                     // Two individually-finite values can add to INFINITY
                     // (e.g. f64::MAX/2 + f64::MAX/2). Catch the overflow here.
                     if !scope.position.is_finite() {
@@ -1738,11 +2306,12 @@ impl Interpreter {
                     }
                 }
 
-                ShapeOp::Scale(v) => {
-                    if !v.is_finite() || v.x <= 0.0 || v.y <= 0.0 || v.z <= 0.0 {
+                ShapeOp::Scale([x, y, z]) => {
+                    let v = Vec3::new(ev!(x), ev!(y), ev!(z));
+                    if v.x <= 0.0 || v.y <= 0.0 || v.z <= 0.0 {
                         return Err(ShapeError::InvalidNumericValue);
                     }
-                    scope.size *= *v;
+                    scope.size *= v;
                     // Two individually-finite scale values can multiply to INFINITY
                     // (e.g. 1e200 * 1e200). Catch the overflow here before it
                     // propagates into Split/Repeat and causes NaN via ∞ − ∞.
@@ -1753,6 +2322,164 @@ impl Interpreter {
 
                 ShapeOp::Mat(mat) => {
                     material = Some(mat.clone());
+                }
+
+                ShapeOp::Label(name) => {
+                    label = Some(name.clone());
+                }
+
+                ShapeOp::Size([x, y, z]) => {
+                    let v = Vec3::new(ev!(x), ev!(y), ev!(z));
+                    if v.x < 0.0 || v.y < 0.0 || v.z < 0.0 {
+                        return Err(ShapeError::InvalidNumericValue);
+                    }
+                    scope.size = v;
+                }
+
+                ShapeOp::Center { x, y, z } => {
+                    // Current local offset relative to the rule-entry frame.
+                    let mut local = entry_scope
+                        .rotation
+                        .inverse()
+                        .mul_vec3(scope.position - entry_scope.position);
+                    if *x {
+                        local.x = (entry_scope.size.x - scope.size.x) / 2.0;
+                    }
+                    if *y {
+                        local.y = (entry_scope.size.y - scope.size.y) / 2.0;
+                    }
+                    if *z {
+                        local.z = (entry_scope.size.z - scope.size.z) / 2.0;
+                    }
+                    scope.position = entry_scope.position + entry_scope.rotation * local;
+                    if !scope.position.is_finite() {
+                        return Err(ShapeError::InvalidNumericValue);
+                    }
+                }
+
+                ShapeOp::Mirror => {
+                    if let Some(profile) = &mut face_profile {
+                        *profile = mirror_profile(profile);
+                    }
+                }
+
+                // ── Branching: ShapeL / ShapeU footprint carving ─────────
+                ShapeOp::ShapeL { front, side, cases } => {
+                    let d = ev!(front);
+                    let w = ev!(side);
+                    let (sx, sz) = (scope.size.x, scope.size.z);
+                    if d <= 0.0 || w <= 0.0 || d >= sz - 1e-9 || w >= sx - 1e-9 {
+                        return Err(ShapeError::InvalidNumericValue);
+                    }
+                    // Front bar (full width), side leg (remaining depth),
+                    // remainder rectangle.
+                    let parts: [(CarveSelector, Vec3, Vec3); 3] = [
+                        (
+                            CarveSelector::Shape,
+                            Vec3::ZERO,
+                            Vec3::new(sx, scope.size.y, d),
+                        ),
+                        (
+                            CarveSelector::Shape,
+                            Vec3::new(0.0, 0.0, d),
+                            Vec3::new(w, scope.size.y, sz - d),
+                        ),
+                        (
+                            CarveSelector::Remainder,
+                            Vec3::new(w, 0.0, d),
+                            Vec3::new(sx - w, scope.size.y, sz - d),
+                        ),
+                    ];
+                    if queue.len() + parts.len() > MAX_QUEUE {
+                        return Err(ShapeError::CapacityOverflow);
+                    }
+                    for (selector, local_off, size) in parts {
+                        let Some(case) = find_carve_rule(selector, cases) else {
+                            continue;
+                        };
+                        let pos = scope.position + scope.rotation * local_off;
+                        let child = Scope::new(pos, scope.rotation, size);
+                        child.validate()?;
+                        let args = ev_args!(&case.rule);
+                        queue.push_back(WorkItem {
+                            scope: child,
+                            rule: case.rule.name.clone(),
+                            args,
+                            depth: depth + 1,
+                            taper: 0.0,
+                            face_profile_override: None,
+                            material: material.clone(),
+                            split_i,
+                            split_n,
+                            rng_state: fork!(),
+                            label: label.clone(),
+                        });
+                    }
+                    return Ok(());
+                }
+
+                ShapeOp::ShapeU {
+                    front,
+                    left,
+                    right,
+                    cases,
+                } => {
+                    let d = ev!(front);
+                    let wl = ev!(left);
+                    let wr = ev!(right);
+                    let (sx, sz) = (scope.size.x, scope.size.z);
+                    if d <= 0.0 || wl <= 0.0 || wr <= 0.0 || d >= sz - 1e-9 || wl + wr >= sx - 1e-9
+                    {
+                        return Err(ShapeError::InvalidNumericValue);
+                    }
+                    let parts: [(CarveSelector, Vec3, Vec3); 4] = [
+                        (
+                            CarveSelector::Shape,
+                            Vec3::ZERO,
+                            Vec3::new(sx, scope.size.y, d),
+                        ),
+                        (
+                            CarveSelector::Shape,
+                            Vec3::new(0.0, 0.0, d),
+                            Vec3::new(wl, scope.size.y, sz - d),
+                        ),
+                        (
+                            CarveSelector::Shape,
+                            Vec3::new(sx - wr, 0.0, d),
+                            Vec3::new(wr, scope.size.y, sz - d),
+                        ),
+                        (
+                            CarveSelector::Remainder,
+                            Vec3::new(wl, 0.0, d),
+                            Vec3::new(sx - wl - wr, scope.size.y, sz - d),
+                        ),
+                    ];
+                    if queue.len() + parts.len() > MAX_QUEUE {
+                        return Err(ShapeError::CapacityOverflow);
+                    }
+                    for (selector, local_off, size) in parts {
+                        let Some(case) = find_carve_rule(selector, cases) else {
+                            continue;
+                        };
+                        let pos = scope.position + scope.rotation * local_off;
+                        let child = Scope::new(pos, scope.rotation, size);
+                        child.validate()?;
+                        let args = ev_args!(&case.rule);
+                        queue.push_back(WorkItem {
+                            scope: child,
+                            rule: case.rule.name.clone(),
+                            args,
+                            depth: depth + 1,
+                            taper: 0.0,
+                            face_profile_override: None,
+                            material: material.clone(),
+                            split_i,
+                            split_n,
+                            rng_state: fork!(),
+                            label: label.clone(),
+                        });
+                    }
+                    return Ok(());
                 }
 
                 ShapeOp::Polygon(verts) => {
@@ -1777,42 +2504,202 @@ impl Interpreter {
                 // when no already-emitted terminal overlaps the current scope;
                 // IfOccluded is the inverse. The current rule body terminates
                 // either way (these are branching ops).
-                ShapeOp::IfClear { rule } => {
+                ShapeOp::IfClear { rule, label: filt } => {
                     let occluded = model
                         .terminals
                         .iter()
+                        .filter(|t| filt.is_none() || t.label.as_deref() == filt.as_deref())
                         .any(|t| scope_obb_overlaps_terminal(&scope, t));
                     if !occluded {
                         if queue.len() >= MAX_QUEUE {
                             return Err(ShapeError::CapacityOverflow);
                         }
+                        let args = ev_args!(rule);
                         queue.push_back(WorkItem {
                             scope,
-                            rule: rule.clone(),
+                            rule: rule.name.clone(),
+                            args,
                             depth: depth + 1,
                             taper,
                             face_profile_override: face_profile.take(),
                             material: material.clone(),
+                            split_i,
+                            split_n,
+                            rng_state: fork!(),
+                            label: label.clone(),
                         });
                     }
                     return Ok(());
                 }
-                ShapeOp::IfOccluded { rule } => {
+                ShapeOp::IfOccluded { rule, label: filt } => {
                     let occluded = model
                         .terminals
                         .iter()
+                        .filter(|t| filt.is_none() || t.label.as_deref() == filt.as_deref())
                         .any(|t| scope_obb_overlaps_terminal(&scope, t));
                     if occluded {
                         if queue.len() >= MAX_QUEUE {
                             return Err(ShapeError::CapacityOverflow);
                         }
+                        let args = ev_args!(rule);
                         queue.push_back(WorkItem {
                             scope,
-                            rule: rule.clone(),
+                            rule: rule.name.clone(),
+                            args,
                             depth: depth + 1,
                             taper,
                             face_profile_override: face_profile.take(),
                             material: material.clone(),
+                            split_i,
+                            split_n,
+                            rng_state: fork!(),
+                            label: label.clone(),
+                        });
+                    }
+                    return Ok(());
+                }
+
+                ShapeOp::IfInside { rule, label: filt } => {
+                    let inside = model
+                        .terminals
+                        .iter()
+                        .filter(|t| filt.is_none() || t.label.as_deref() == filt.as_deref())
+                        .any(|t| crate::query::scope_inside_terminal(&scope, t));
+                    if inside {
+                        if queue.len() >= MAX_QUEUE {
+                            return Err(ShapeError::CapacityOverflow);
+                        }
+                        let args = ev_args!(rule);
+                        queue.push_back(WorkItem {
+                            scope,
+                            rule: rule.name.clone(),
+                            args,
+                            depth: depth + 1,
+                            taper,
+                            face_profile_override: face_profile.take(),
+                            material: material.clone(),
+                            split_i,
+                            split_n,
+                            rng_state: fork!(),
+                            label: label.clone(),
+                        });
+                    }
+                    return Ok(());
+                }
+
+                ShapeOp::IfTouches { rule, label: filt } => {
+                    let touches = model
+                        .terminals
+                        .iter()
+                        .filter(|t| filt.is_none() || t.label.as_deref() == filt.as_deref())
+                        .any(|t| crate::query::scope_touches_terminal(&scope, t));
+                    if touches {
+                        if queue.len() >= MAX_QUEUE {
+                            return Err(ShapeError::CapacityOverflow);
+                        }
+                        let args = ev_args!(rule);
+                        queue.push_back(WorkItem {
+                            scope,
+                            rule: rule.name.clone(),
+                            args,
+                            depth: depth + 1,
+                            taper,
+                            face_profile_override: face_profile.take(),
+                            material: material.clone(),
+                            split_i,
+                            split_n,
+                            rng_state: fork!(),
+                            label: label.clone(),
+                        });
+                    }
+                    return Ok(());
+                }
+
+                // ── Coordination: Pick ───────────────────────────────────
+                //
+                // The winning index is a pure function of (seed, key): every
+                // Pick with this key, anywhere in the derivation, agrees.
+                ShapeOp::Pick { key, choices } => {
+                    if choices.is_empty() {
+                        return Ok(());
+                    }
+                    let mut pick_rng = Pcg64::seed_from_u64(splitmix64(self.seed ^ fnv1a(key)));
+                    use rand::Rng as _;
+                    let total: f64 = choices.iter().map(|(w, _)| w).sum();
+                    let chosen = if total <= 0.0 {
+                        &choices[0].1
+                    } else {
+                        let r = pick_rng.random::<f64>() * total;
+                        let mut acc = 0.0;
+                        let mut sel = &choices[choices.len() - 1].1;
+                        for (w, call) in choices {
+                            acc += w;
+                            if r < acc {
+                                sel = call;
+                                break;
+                            }
+                        }
+                        sel
+                    };
+                    if queue.len() >= MAX_QUEUE {
+                        return Err(ShapeError::CapacityOverflow);
+                    }
+                    let args = ev_args!(chosen);
+                    queue.push_back(WorkItem {
+                        scope,
+                        rule: chosen.name.clone(),
+                        args,
+                        depth: depth + 1,
+                        taper,
+                        face_profile_override: face_profile.take(),
+                        material: material.clone(),
+                        split_i,
+                        split_n,
+                        rng_state: fork!(),
+                        label: label.clone(),
+                    });
+                    return Ok(());
+                }
+
+                // ── Branching: Scatter ───────────────────────────────────
+                ShapeOp::Scatter {
+                    volume,
+                    count,
+                    rule,
+                } => {
+                    let n_f = ev!(count);
+                    if n_f < 0.0 {
+                        return Err(ShapeError::InvalidNumericValue);
+                    }
+                    let n = (n_f.floor() as usize).min(MAX_SCATTER_POINTS);
+                    if queue.len() + n > MAX_QUEUE {
+                        return Err(ShapeError::CapacityOverflow);
+                    }
+                    use rand::Rng as _;
+                    for i in 0..n {
+                        let px = rng.random::<f64>() * scope.size.x;
+                        let py = if *volume {
+                            rng.random::<f64>() * scope.size.y
+                        } else {
+                            scope.size.y
+                        };
+                        let pz = rng.random::<f64>() * scope.size.z;
+                        let pos = scope.position + scope.rotation * Vec3::new(px, py, pz);
+                        let child = Scope::new(pos, scope.rotation, Vec3::ZERO);
+                        child.validate()?;
+                        let args = ev_args!(rule);
+                        queue.push_back(WorkItem {
+                            scope: child,
+                            rule: rule.name.clone(),
+                            args,
+                            depth: depth + 1,
+                            taper: 0.0,
+                            face_profile_override: None,
+                            material: material.clone(),
+                            split_i: i,
+                            split_n: n,
+                            rng_state: fork!(),
+                            label: label.clone(),
                         });
                     }
                     return Ok(());
@@ -1857,14 +2744,14 @@ impl Interpreter {
 
                 // ── Branching: Offset ─────────────────────────────────────
                 ShapeOp::Offset { distance, cases } => {
-                    if !distance.is_finite() {
+                    let distance = ev!(distance);
+                    // Negative distance = inset; positive = outset (0.3):
+                    // the Inside region grows past the face and the Border
+                    // ring lies outside the original boundary.
+                    if distance == 0.0 {
                         return Err(ShapeError::InvalidNumericValue);
                     }
-                    // Negative distance = inset.
-                    let inset = -*distance;
-                    if inset <= 0.0 {
-                        return Err(ShapeError::InvalidNumericValue);
-                    }
+                    let inset = -distance;
                     let sx = scope.size.x;
                     let sy = scope.size.y;
                     let inside_w = sx - 2.0 * inset;
@@ -1887,13 +2774,19 @@ impl Interpreter {
                         let child_scope =
                             Scope::new(pos, scope.rotation, Vec3::new(inside_w, inside_h, 0.0));
                         child_scope.validate()?;
+                        let args = ev_args!(rule);
                         queue.push_back(WorkItem {
                             scope: child_scope,
-                            rule: rule.to_string(),
+                            rule: rule.name.clone(),
+                            args,
                             depth: depth + 1,
                             taper: 0.0,
                             face_profile_override: None,
                             material: material.clone(),
+                            split_i,
+                            split_n,
+                            rng_state: fork!(),
+                            label: label.clone(),
                         });
                     }
                     if let Some(rule) = find_offset_rule(OffsetSelector::Border, cases) {
@@ -1917,13 +2810,19 @@ impl Interpreter {
                             let pos = scope.position + scope.rotation * local_off;
                             let child_scope = Scope::new(pos, scope.rotation, strip_size);
                             child_scope.validate()?;
+                            let args = ev_args!(rule);
                             queue.push_back(WorkItem {
                                 scope: child_scope,
-                                rule: rule.to_string(),
+                                rule: rule.name.clone(),
+                                args,
                                 depth: depth + 1,
                                 taper: 0.0,
                                 face_profile_override: None,
                                 material: material.clone(),
+                                split_i,
+                                split_n,
+                                rng_state: fork!(),
+                                label: label.clone(),
                             });
                         }
                     }
@@ -1931,16 +2830,70 @@ impl Interpreter {
                 }
 
                 // ── Branching: Roof ───────────────────────────────────────
-                ShapeOp::Roof { config, cases } => {
+                ShapeOp::Roof { spec, cases } => {
+                    // Resolve the expression-valued spec into a numeric config.
+                    // `height=` overrides pitch: the rise is measured over half
+                    // the narrower footprint axis, so mixed-width wings sharing
+                    // one target height meet at the same ridge line.
+                    let pitch = if let Some(h_expr) = &spec.height {
+                        let h = ev!(h_expr);
+                        if h <= 0.0 {
+                            return Err(ShapeError::InvalidNumericValue);
+                        }
+                        // Shed rises over its full depth; ridge types over
+                        // half the narrower span.
+                        let run = if spec.roof_type == RoofType::Shed {
+                            scope.size.z.max(1e-9)
+                        } else {
+                            (scope.size.x.min(scope.size.z) / 2.0).max(1e-9)
+                        };
+                        (h / run).atan().to_degrees()
+                    } else {
+                        ev!(&spec.pitch)
+                    };
+                    let secondary_pitch = match &spec.secondary_pitch {
+                        Some(e) => Some(ev!(e)),
+                        None => None,
+                    };
+                    let tier_height = match &spec.tier_height {
+                        Some(e) => Some(ev!(e)),
+                        None => None,
+                    };
+                    let config = RoofConfig {
+                        roof_type: spec.roof_type,
+                        pitch,
+                        secondary_pitch,
+                        overhang: ev!(&spec.overhang),
+                        ridge_offset: ev!(&spec.ridge_offset),
+                        fascia_depth: ev!(&spec.fascia_depth),
+                        tier_height,
+                    };
+                    let resolved_cases = {
+                        let mut rcs = Vec::with_capacity(cases.len());
+                        for c in cases {
+                            let args = ev_args!(&c.rule);
+                            rcs.push(ResolvedRoofCase {
+                                selector: c.selector,
+                                name: c.rule.name.clone(),
+                                args,
+                            });
+                        }
+                        rcs
+                    };
                     apply_roof(
-                        config,
-                        cases,
+                        &config,
+                        &resolved_cases,
                         &scope,
                         depth,
                         &material,
                         queue,
                         model,
                         self.max_terminals,
+                        split_i,
+                        split_n,
+                        rng_state,
+                        spec.ridge_axis,
+                        &label,
                     )?;
                     return Ok(());
                 }
@@ -1967,26 +2920,157 @@ impl Interpreter {
                         if queue.len() >= MAX_QUEUE {
                             return Err(ShapeError::CapacityOverflow);
                         }
+                        let args = ev_args!(rule);
                         queue.push_back(WorkItem {
                             scope: attach_scope,
-                            rule: rule.to_string(),
+                            rule: rule.name.clone(),
+                            args,
                             depth: depth + 1,
                             taper: 0.0,
                             face_profile_override: None,
                             material: material.clone(),
+                            split_i,
+                            split_n,
+                            rng_state: fork!(),
+                            label: label.clone(),
                         });
                     }
                     return Ok(());
                 }
 
                 // ── Branching: Split ──────────────────────────────────────
-                ShapeOp::Split { axis, slots, snap } => {
+                ShapeOp::Split {
+                    axis,
+                    entries,
+                    snap,
+                } => {
                     let total = match axis {
                         Axis::X => scope.size.x,
                         Axis::Y => scope.size.y,
                         Axis::Z => scope.size.z,
                     };
-                    let mut sizes = resolve_split_sizes(slots, total)?;
+                    // Flatten entries (rhythm groups tile to fill) into an
+                    // ordered slot list with resolved sizes.
+                    let mut flat: Vec<(&SplitSlot, ResolvedSize)> = Vec::new();
+                    {
+                        macro_rules! resolve_size {
+                            ($slot:expr) => {
+                                match &$slot.size {
+                                    SplitSize::Absolute(e) => ResolvedSize::Absolute(ev!(e)),
+                                    SplitSize::Relative(e) => ResolvedSize::Relative(ev!(e)),
+                                    SplitSize::Floating(e) => ResolvedSize::Floating(ev!(e)),
+                                }
+                            };
+                        }
+                        // Pass 1: resolve every size; compute outside fixed
+                        // sum, outside float weight, and the group's nominal
+                        // copy width (floats inside count at their weight).
+                        let mut resolved_entries: Vec<(usize, Vec<ResolvedSize>)> =
+                            Vec::with_capacity(entries.len());
+                        let mut outside_fixed = 0.0_f64;
+                        let mut outside_float_w = 0.0_f64;
+                        let mut group_nominal = 0.0_f64;
+                        let mut group_len = 0usize;
+                        for (ei, entry) in entries.iter().enumerate() {
+                            match entry {
+                                SplitEntry::Slot(slot) => {
+                                    let r = resolve_size!(slot);
+                                    match r {
+                                        ResolvedSize::Absolute(v) => outside_fixed += v,
+                                        ResolvedSize::Relative(t) => outside_fixed += t * total,
+                                        ResolvedSize::Floating(w) => outside_float_w += w,
+                                    }
+                                    resolved_entries.push((ei, vec![r]));
+                                }
+                                SplitEntry::Group(slots) => {
+                                    let mut rs = Vec::with_capacity(slots.len());
+                                    for slot in slots {
+                                        let r = resolve_size!(slot);
+                                        group_nominal += match r {
+                                            ResolvedSize::Absolute(v) => v,
+                                            ResolvedSize::Relative(t) => t * total,
+                                            ResolvedSize::Floating(w) => w,
+                                        };
+                                        rs.push(r);
+                                    }
+                                    group_len = slots.len();
+                                    resolved_entries.push((ei, rs));
+                                }
+                            }
+                        }
+                        if !outside_fixed.is_finite()
+                            || !outside_float_w.is_finite()
+                            || !group_nominal.is_finite()
+                        {
+                            return Err(ShapeError::InvalidNumericValue);
+                        }
+                        if outside_fixed > total + 1e-9 {
+                            return Err(ShapeError::SplitOverflow(total));
+                        }
+                        let remaining = (total - outside_fixed).max(0.0);
+                        // Copies of the whole pattern that fit the remainder.
+                        let k = if group_len > 0 && group_nominal > 1e-12 {
+                            ((remaining + 1e-9) / group_nominal).floor() as usize
+                        } else {
+                            0
+                        };
+                        let singles = entries.len() - usize::from(group_len > 0);
+                        if singles + k * group_len > MAX_SPLIT_CHILDREN {
+                            return Err(ShapeError::CapacityOverflow);
+                        }
+                        let leftover = remaining - k as f64 * group_nominal;
+                        // Leftover space: outside floats absorb it; with no
+                        // floats the copies stretch uniformly; a remainder
+                        // nothing can absorb is an authoring error.
+                        let copy_scale = if group_len > 0 && outside_float_w <= 0.0 {
+                            if k == 0 {
+                                if remaining > 1e-9 {
+                                    return Err(ShapeError::SplitOverflow(total));
+                                }
+                                1.0
+                            } else {
+                                remaining / (k as f64 * group_nominal)
+                            }
+                        } else {
+                            1.0
+                        };
+                        for (ei, rs) in &resolved_entries {
+                            match &entries[*ei] {
+                                SplitEntry::Slot(slot) => {
+                                    let r = match rs[0] {
+                                        ResolvedSize::Floating(w) => {
+                                            // Convert to an absolute share of
+                                            // the float pool now that the
+                                            // group has taken its copies.
+                                            if outside_float_w <= 0.0 {
+                                                return Err(ShapeError::NoFloatingSlots);
+                                            }
+                                            ResolvedSize::Absolute(leftover * (w / outside_float_w))
+                                        }
+                                        other => other,
+                                    };
+                                    flat.push((slot, r));
+                                }
+                                SplitEntry::Group(slots) => {
+                                    for _copy in 0..k {
+                                        for (slot, r) in slots.iter().zip(rs.iter()) {
+                                            let v = match *r {
+                                                ResolvedSize::Absolute(v) => v,
+                                                ResolvedSize::Relative(t) => t * total,
+                                                ResolvedSize::Floating(w) => w,
+                                            };
+                                            flat.push((
+                                                slot,
+                                                ResolvedSize::Absolute(v * copy_scale),
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let resolved: Vec<ResolvedSize> = flat.iter().map(|(_, r)| *r).collect();
+                    let mut sizes = resolve_split_sizes(&resolved, total)?;
                     // Snap-aware adjustment: shift interior boundaries to the
                     // nearest registered snap-plane along `axis` if within
                     // tolerance, then redistribute the offset across the two
@@ -2002,22 +3086,119 @@ impl Interpreter {
                             &model.snap_planes,
                         );
                     }
-                    if queue.len() + slots.len() > MAX_QUEUE {
+                    if queue.len() + flat.len() > MAX_QUEUE {
                         return Err(ShapeError::CapacityOverflow);
                     }
+                    let child_n = flat.len();
                     let mut offset = 0.0;
-                    for (slot, size) in slots.iter().zip(sizes.iter()) {
+                    for (i, ((slot, _), size)) in flat.iter().zip(sizes.iter()).enumerate() {
                         let child = slice_scope(&scope, *axis, offset, *size);
                         child.validate()?;
+                        let args = ev_args!(&slot.rule);
                         queue.push_back(WorkItem {
                             scope: child,
-                            rule: slot.rule.clone(),
+                            rule: slot.rule.name.clone(),
+                            args,
                             depth: depth + 1,
                             taper: 0.0,
                             face_profile_override: None,
                             material: material.clone(),
+                            split_i: i,
+                            split_n: child_n,
+                            rng_state: fork!(),
+                            label: label.clone(),
                         });
                         offset += size;
+                    }
+                    return Ok(());
+                }
+
+                // ── Branching: SplitArea ──────────────────────────────────
+                //
+                // Slot sizes are target areas; lengths are recovered through
+                // the cross-axis extent, then the normal split solver runs.
+                ShapeOp::SplitArea { axis, slots } => {
+                    let (total, cross) = match axis {
+                        Axis::X => (scope.size.x, scope.size.z),
+                        Axis::Z => (scope.size.z, scope.size.x),
+                        Axis::Y => return Err(ShapeError::InvalidNumericValue),
+                    };
+                    if !cross.is_finite() || cross <= 1e-12 {
+                        return Err(ShapeError::InvalidNumericValue);
+                    }
+                    let resolved: Vec<ResolvedSize> = {
+                        let mut v = Vec::with_capacity(slots.len());
+                        for slot in slots {
+                            v.push(match &slot.size {
+                                // Absolute areas become lengths; relative and
+                                // floating shares are scale-free.
+                                SplitSize::Absolute(e) => ResolvedSize::Absolute(ev!(e) / cross),
+                                SplitSize::Relative(e) => ResolvedSize::Relative(ev!(e)),
+                                SplitSize::Floating(e) => ResolvedSize::Floating(ev!(e)),
+                            });
+                        }
+                        v
+                    };
+                    let sizes = resolve_split_sizes(&resolved, total)?;
+                    if queue.len() + slots.len() > MAX_QUEUE {
+                        return Err(ShapeError::CapacityOverflow);
+                    }
+                    let child_n = slots.len();
+                    let mut offset = 0.0;
+                    for (i, (slot, size)) in slots.iter().zip(sizes.iter()).enumerate() {
+                        let child = slice_scope(&scope, *axis, offset, *size);
+                        child.validate()?;
+                        let args = ev_args!(&slot.rule);
+                        queue.push_back(WorkItem {
+                            scope: child,
+                            rule: slot.rule.name.clone(),
+                            args,
+                            depth: depth + 1,
+                            taper: 0.0,
+                            face_profile_override: None,
+                            material: material.clone(),
+                            split_i: i,
+                            split_n: child_n,
+                            rng_state: fork!(),
+                            label: label.clone(),
+                        });
+                        offset += size;
+                    }
+                    return Ok(());
+                }
+
+                // ── Branching: Fit ────────────────────────────────────────
+                //
+                // First candidate whose minimum extent fits the scope wins
+                // the whole scope; none fitting vanishes the shape.
+                ShapeOp::Fit { axis, candidates } => {
+                    let extent = match axis {
+                        Axis::X => scope.size.x,
+                        Axis::Y => scope.size.y,
+                        Axis::Z => scope.size.z,
+                    };
+                    for cand in candidates {
+                        let min = ev!(&cand.min_size);
+                        if min <= extent + 1e-9 {
+                            if queue.len() >= MAX_QUEUE {
+                                return Err(ShapeError::CapacityOverflow);
+                            }
+                            let args = ev_args!(&cand.rule);
+                            queue.push_back(WorkItem {
+                                scope,
+                                rule: cand.rule.name.clone(),
+                                args,
+                                depth: depth + 1,
+                                taper,
+                                face_profile_override: face_profile.take(),
+                                material: material.clone(),
+                                split_i,
+                                split_n,
+                                rng_state: fork!(),
+                                label: label.clone(),
+                            });
+                            return Ok(());
+                        }
                     }
                     return Ok(());
                 }
@@ -2035,11 +3216,17 @@ impl Interpreter {
                     if tile_sizes.is_empty() {
                         return Err(ShapeError::InvalidNumericValue);
                     }
-                    for ts in tile_sizes {
-                        if !ts.is_finite() || *ts <= 0.0 {
-                            return Err(ShapeError::InvalidNumericValue);
+                    let tile_sizes: Vec<f64> = {
+                        let mut v = Vec::with_capacity(tile_sizes.len());
+                        for ts in tile_sizes {
+                            let t = ev!(ts);
+                            if t <= 0.0 {
+                                return Err(ShapeError::InvalidNumericValue);
+                            }
+                            v.push(t);
                         }
-                    }
+                        v
+                    };
                     let total = match axis {
                         Axis::X => scope.size.x,
                         Axis::Y => scope.size.y,
@@ -2082,18 +3269,27 @@ impl Interpreter {
                     }
                     if !placed.is_empty() {
                         let scale = total / acc;
+                        let child_n = placed.len();
                         let mut offset = 0.0_f64;
-                        for tile in &placed {
+                        for (i, tile) in placed.iter().enumerate() {
                             let actual = tile * scale;
                             let child = slice_scope(&scope, *axis, offset, actual);
                             child.validate()?;
+                            // Args re-evaluate per tile: `Bay(rand(0, 3))` rolls
+                            // once per placed tile, not once for the whole row.
+                            let args = ev_args!(rule);
                             queue.push_back(WorkItem {
                                 scope: child,
-                                rule: rule.clone(),
+                                rule: rule.name.clone(),
+                                args,
                                 depth: depth + 1,
                                 taper: 0.0,
                                 face_profile_override: None,
                                 material: material.clone(),
+                                split_i: i,
+                                split_n: child_n,
+                                rng_state: fork!(),
+                                label: label.clone(),
                             });
                             offset += actual;
                         }
@@ -2106,6 +3302,42 @@ impl Interpreter {
                 // Each face scope is properly oriented so that local Z points
                 // along the outward face normal. Rules can then use Split(X/Y)
                 // or Repeat(X) naturally on any face of the parent volume.
+                ShapeOp::Comp(CompTarget::Edges(cases)) => {
+                    let descs = edge_descs(scope.size);
+                    if queue.len() + descs.len() > MAX_QUEUE {
+                        return Err(ShapeError::CapacityOverflow);
+                    }
+                    for (class, origin, dir, len) in descs {
+                        let Some(rule) = find_edge_rule(class, cases) else {
+                            continue;
+                        };
+                        if len <= 1e-9 {
+                            continue;
+                        }
+                        let pos = scope.position + scope.rotation * origin;
+                        // Local X runs along the edge (deterministic frame).
+                        let rot =
+                            (scope.rotation * Quat::from_rotation_arc(Vec3::X, dir)).normalize();
+                        let child = Scope::new(pos, rot, Vec3::new(len, 0.0, 0.0));
+                        child.validate()?;
+                        let args = ev_args!(rule);
+                        queue.push_back(WorkItem {
+                            scope: child,
+                            rule: rule.name.clone(),
+                            args,
+                            depth: depth + 1,
+                            taper: 0.0,
+                            face_profile_override: None,
+                            material: material.clone(),
+                            split_i,
+                            split_n,
+                            rng_state: fork!(),
+                            label: label.clone(),
+                        });
+                    }
+                    return Ok(());
+                }
+
                 ShapeOp::Comp(CompTarget::Faces(cases)) => {
                     // face_descs always returns exactly 6 faces; guard before any push.
                     if queue.len() + 6 > MAX_QUEUE {
@@ -2120,13 +3352,19 @@ impl Interpreter {
                         let face_rotation = scope.rotation * rot_delta;
                         let face_scope = Scope::new(face_pos, face_rotation, face_size);
                         face_scope.validate()?;
+                        let args = ev_args!(&rule);
                         queue.push_back(WorkItem {
                             scope: face_scope,
-                            rule: rule.to_string(),
+                            rule: rule.name.clone(),
+                            args,
                             depth: depth + 1,
                             taper: 0.0,
                             face_profile_override: None,
                             material: material.clone(),
+                            split_i,
+                            split_n,
+                            rng_state: fork!(),
+                            label: label.clone(),
                         });
                     }
                     return Ok(());
@@ -2140,19 +3378,27 @@ impl Interpreter {
                     let profile = face_profile
                         .take()
                         .unwrap_or_else(|| taper_to_profile(taper));
-                    model.push(Terminal::new_profiled(scope, mesh_id, profile, material));
+                    let mut terminal = Terminal::new_profiled(scope, mesh_id, profile, material);
+                    terminal.label = label;
+                    model.push(terminal);
                     return Ok(());
                 }
 
                 // ── Delegate: named sub-rule ──────────────────────────────
-                ShapeOp::Rule(name) => {
+                ShapeOp::Rule(call) => {
+                    let args = ev_args!(call);
                     queue.push_back(WorkItem {
                         scope,
-                        rule: name.clone(),
+                        rule: call.name.clone(),
+                        args,
                         depth: depth + 1,
                         taper,
                         face_profile_override: face_profile,
                         material,
+                        split_i,
+                        split_n,
+                        rng_state: fork!(),
+                        label: label.clone(),
                     });
                     return Ok(());
                 }
@@ -2174,17 +3420,39 @@ mod tests {
     fn slot(size: SplitSize, rule: &str) -> SplitSlot {
         SplitSlot {
             size,
-            rule: rule.to_string(),
+            rule: rule.into(),
         }
+    }
+
+    /// Wraps a quaternion into literal (w, x, y, z) rotation arguments.
+    fn qexpr(q: Quat) -> [Expr; 4] {
+        [
+            Expr::lit(q.w),
+            Expr::lit(q.x),
+            Expr::lit(q.y),
+            Expr::lit(q.z),
+        ]
+    }
+
+    /// Evaluates literal-only slot sizes for the resolver tests.
+    fn resolved(slots: &[SplitSlot]) -> Vec<ResolvedSize> {
+        slots
+            .iter()
+            .map(|s| match &s.size {
+                SplitSize::Absolute(e) => ResolvedSize::Absolute(e.as_lit().unwrap()),
+                SplitSize::Relative(e) => ResolvedSize::Relative(e.as_lit().unwrap()),
+                SplitSize::Floating(e) => ResolvedSize::Floating(e.as_lit().unwrap()),
+            })
+            .collect()
     }
 
     #[test]
     fn test_resolve_split_absolute() {
         let slots = vec![
-            slot(SplitSize::Absolute(3.0), "A"),
-            slot(SplitSize::Absolute(7.0), "B"),
+            slot(SplitSize::abs(3.0), "A"),
+            slot(SplitSize::abs(7.0), "B"),
         ];
-        let sizes = resolve_split_sizes(&slots, 10.0).unwrap();
+        let sizes = resolve_split_sizes(&resolved(&slots), 10.0).unwrap();
         assert!((sizes[0] - 3.0).abs() < 1e-9);
         assert!((sizes[1] - 7.0).abs() < 1e-9);
     }
@@ -2192,10 +3460,10 @@ mod tests {
     #[test]
     fn test_resolve_split_floating_equal() {
         let slots = vec![
-            slot(SplitSize::Floating(1.0), "A"),
-            slot(SplitSize::Floating(1.0), "B"),
+            slot(SplitSize::float(1.0), "A"),
+            slot(SplitSize::float(1.0), "B"),
         ];
-        let sizes = resolve_split_sizes(&slots, 10.0).unwrap();
+        let sizes = resolve_split_sizes(&resolved(&slots), 10.0).unwrap();
         assert!((sizes[0] - 5.0).abs() < 1e-9);
         assert!((sizes[1] - 5.0).abs() < 1e-9);
     }
@@ -2203,11 +3471,11 @@ mod tests {
     #[test]
     fn test_resolve_split_mixed() {
         let slots = vec![
-            slot(SplitSize::Absolute(2.0), "Base"),
-            slot(SplitSize::Floating(1.0), "A"),
-            slot(SplitSize::Floating(1.0), "B"),
+            slot(SplitSize::abs(2.0), "Base"),
+            slot(SplitSize::float(1.0), "A"),
+            slot(SplitSize::float(1.0), "B"),
         ];
-        let sizes = resolve_split_sizes(&slots, 10.0).unwrap();
+        let sizes = resolve_split_sizes(&resolved(&slots), 10.0).unwrap();
         assert!((sizes[0] - 2.0).abs() < 1e-9);
         assert!((sizes[1] - 4.0).abs() < 1e-9);
         assert!((sizes[2] - 4.0).abs() < 1e-9);
@@ -2216,11 +3484,11 @@ mod tests {
     #[test]
     fn test_resolve_split_overflow_rejected() {
         let slots = vec![
-            slot(SplitSize::Absolute(6.0), "A"),
-            slot(SplitSize::Absolute(6.0), "B"),
+            slot(SplitSize::abs(6.0), "A"),
+            slot(SplitSize::abs(6.0), "B"),
         ];
         assert!(matches!(
-            resolve_split_sizes(&slots, 10.0),
+            resolve_split_sizes(&resolved(&slots), 10.0),
             Err(ShapeError::SplitOverflow(_))
         ));
     }
@@ -2230,7 +3498,10 @@ mod tests {
         let mut interp = Interpreter::new();
         interp.add_rule(
             "Lot",
-            vec![ShapeOp::Extrude(10.0), ShapeOp::I("Building".to_string())],
+            vec![
+                ShapeOp::Extrude(Expr::lit(10.0)),
+                ShapeOp::I("Building".to_string()),
+            ],
         );
         let scope = Scope::unit();
         let model = interp.derive(scope, "Lot").unwrap();
@@ -2246,10 +3517,10 @@ mod tests {
             "Building",
             vec![ShapeOp::Split {
                 axis: Axis::Y,
-                slots: vec![
-                    slot(SplitSize::Absolute(2.0), "Ground"),
-                    slot(SplitSize::Floating(1.0), "Upper"),
-                    slot(SplitSize::Absolute(1.5), "Roof"),
+                entries: vec![
+                    slot(SplitSize::abs(2.0), "Ground").into(),
+                    slot(SplitSize::float(1.0), "Upper").into(),
+                    slot(SplitSize::abs(1.5), "Roof").into(),
                 ],
                 snap: None,
             }],
@@ -2265,7 +3536,7 @@ mod tests {
     #[test]
     fn test_derive_depth_limit() {
         let mut interp = Interpreter::new();
-        interp.add_rule("A", vec![ShapeOp::Rule("A".to_string())]);
+        interp.add_rule("A", vec![ShapeOp::Rule("A".into())]);
         interp.max_depth = 5;
         let model = interp.derive(Scope::unit(), "A");
         assert!(matches!(model, Err(ShapeError::DepthLimitExceeded(_))));
@@ -2279,15 +3550,15 @@ mod tests {
             vec![ShapeOp::Comp(CompTarget::Faces(vec![
                 crate::ops::CompFaceCase {
                     selector: FaceSelector::Top,
-                    rule: "Roof".to_string(),
+                    rule: "Roof".into(),
                 },
                 crate::ops::CompFaceCase {
                     selector: FaceSelector::Side,
-                    rule: "Wall".to_string(),
+                    rule: "Wall".into(),
                 },
                 crate::ops::CompFaceCase {
                     selector: FaceSelector::Bottom,
-                    rule: "Base".to_string(),
+                    rule: "Base".into(),
                 },
             ]))],
         );
@@ -2303,8 +3574,8 @@ mod tests {
             "Facade",
             vec![ShapeOp::Repeat {
                 axis: Axis::X,
-                tile_sizes: vec![2.0],
-                rule: "Window".to_string(),
+                tile_sizes: vec![Expr::lit(2.0)],
+                rule: "Window".into(),
             }],
         );
         let scope = Scope::new(Vec3::ZERO, Quat::IDENTITY, Vec3::new(10.0, 4.0, 0.0));
@@ -2352,8 +3623,8 @@ mod tests {
             "R",
             vec![ShapeOp::Repeat {
                 axis: Axis::X,
-                tile_sizes: vec![f64::MIN_POSITIVE],
-                rule: "Tile".to_string(),
+                tile_sizes: vec![Expr::lit(f64::MIN_POSITIVE)],
+                rule: "Tile".into(),
             }],
         );
         let scope = Scope::new(Vec3::ZERO, Quat::IDENTITY, Vec3::new(1.0, 1.0, 1.0));
@@ -2373,8 +3644,8 @@ mod tests {
         interp.add_rule(
             "R",
             vec![
-                ShapeOp::Scale(Vec3::new(1e200, 1.0, 1.0)),
-                ShapeOp::Scale(Vec3::new(1e200, 1.0, 1.0)), // 1e200*1e200=INFINITY
+                ShapeOp::Scale([Expr::lit(1e200), Expr::lit(1.0), Expr::lit(1.0)]),
+                ShapeOp::Scale([Expr::lit(1e200), Expr::lit(1.0), Expr::lit(1.0)]), // 1e200*1e200=INFINITY
                 ShapeOp::I("Mesh".to_string()),
             ],
         );
@@ -2389,11 +3660,11 @@ mod tests {
     fn test_split_absolute_sum_overflow_rejected() {
         // Absolute slot sizes whose sum overflows to INFINITY must be rejected.
         let slots = vec![
-            slot(SplitSize::Absolute(f64::MAX), "A"),
-            slot(SplitSize::Absolute(f64::MAX), "B"),
+            slot(SplitSize::abs(f64::MAX), "A"),
+            slot(SplitSize::abs(f64::MAX), "B"),
         ];
         assert!(matches!(
-            resolve_split_sizes(&slots, f64::MAX),
+            resolve_split_sizes(&resolved(&slots), f64::MAX),
             Err(ShapeError::InvalidNumericValue)
         ));
     }
@@ -2413,8 +3684,8 @@ mod tests {
             "Big",
             vec![ShapeOp::Repeat {
                 axis: Axis::X,
-                tile_sizes: vec![1e-1],
-                rule: "Tile".to_string(),
+                tile_sizes: vec![Expr::lit(1e-1)],
+                rule: "Tile".into(),
             }],
         );
         let scope = Scope::new(Vec3::ZERO, Quat::IDENTITY, Vec3::new(1e10, 1.0, 1.0));
@@ -2432,7 +3703,7 @@ mod tests {
         interp.add_rule(
             "R",
             vec![
-                ShapeOp::Scale(Vec3::new(-1.0, 1.0, 1.0)),
+                ShapeOp::Scale([Expr::lit(-1.0), Expr::lit(1.0), Expr::lit(1.0)]),
                 ShapeOp::I("Mesh".to_string()),
             ],
         );
@@ -2448,7 +3719,7 @@ mod tests {
         interp.add_rule(
             "R",
             vec![
-                ShapeOp::Scale(Vec3::new(0.0, 1.0, 1.0)),
+                ShapeOp::Scale([Expr::lit(0.0), Expr::lit(1.0), Expr::lit(1.0)]),
                 ShapeOp::I("Mesh".to_string()),
             ],
         );
@@ -2466,10 +3737,10 @@ mod tests {
         // Old code: (1e308 * 2.0) / 3.0 = INFINITY / 3.0 = INFINITY.
         // Fixed:    1e308 * (2.0 / 3.0) = finite.
         let slots = vec![
-            slot(SplitSize::Floating(2.0), "A"),
-            slot(SplitSize::Floating(1.0), "B"),
+            slot(SplitSize::float(2.0), "A"),
+            slot(SplitSize::float(1.0), "B"),
         ];
-        let sizes = resolve_split_sizes(&slots, 1e308).unwrap();
+        let sizes = resolve_split_sizes(&resolved(&slots), 1e308).unwrap();
         assert!(sizes[0].is_finite(), "size[0] overflowed to {}", sizes[0]);
         assert!(sizes[1].is_finite(), "size[1] overflowed to {}", sizes[1]);
         // Proportions must be 2/3 and 1/3.
@@ -2483,11 +3754,11 @@ mod tests {
         // Two floating slots each with weight near f64::MAX; their sum overflows
         // to INFINITY in float_weight_total, which should be caught and rejected.
         let slots = vec![
-            slot(SplitSize::Floating(f64::MAX), "A"),
-            slot(SplitSize::Floating(f64::MAX), "B"),
+            slot(SplitSize::float(f64::MAX), "A"),
+            slot(SplitSize::float(f64::MAX), "B"),
         ];
         assert!(matches!(
-            resolve_split_sizes(&slots, 10.0),
+            resolve_split_sizes(&resolved(&slots), 10.0),
             Err(ShapeError::InvalidNumericValue)
         ));
     }
@@ -2522,7 +3793,7 @@ mod tests {
             vec![ShapeOp::Comp(CompTarget::Faces(vec![
                 crate::ops::CompFaceCase {
                     selector: FaceSelector::All,
-                    rule: "Face".to_string(),
+                    rule: "Face".into(),
                 },
             ]))],
         );
@@ -2623,11 +3894,16 @@ mod tests {
     #[test]
     fn test_degenerate_rotate_op_rejected() {
         // A zero quaternion (len_sq < 1e-12) cannot represent a rotation — must reject.
-        let zero_q = Quat::from_xyzw(0.0, 0.0, 0.0, 0.0);
+        let zero = [
+            Expr::lit(0.0),
+            Expr::lit(0.0),
+            Expr::lit(0.0),
+            Expr::lit(0.0),
+        ];
         let mut interp = Interpreter::new();
         interp.add_rule(
             "R",
-            vec![ShapeOp::Rotate(zero_q), ShapeOp::I("M".to_string())],
+            vec![ShapeOp::Rotate(zero), ShapeOp::I("M".to_string())],
         );
         assert!(matches!(
             interp.derive(Scope::unit(), "R"),
@@ -2643,7 +3919,10 @@ mod tests {
         let mut interp = Interpreter::new();
         interp.add_rule(
             "R",
-            vec![ShapeOp::Rotate(scaled_q), ShapeOp::I("M".to_string())],
+            vec![
+                ShapeOp::Rotate(qexpr(scaled_q)),
+                ShapeOp::I("M".to_string()),
+            ],
         );
         // Should succeed; the terminal scope rotation should be IDENTITY.
         let model = interp.derive(Scope::unit(), "R").unwrap();
@@ -2697,7 +3976,7 @@ mod tests {
         interp.add_rule(
             "R",
             vec![
-                ShapeOp::Rotate(ninety_z),
+                ShapeOp::Rotate(qexpr(ninety_z)),
                 ShapeOp::Align {
                     local_axis: Axis::Y,
                     target: Vec3::Y,
@@ -2763,15 +4042,15 @@ mod tests {
         interp.add_rule(
             "R",
             vec![ShapeOp::Offset {
-                distance: -0.5,
+                distance: Expr::lit(-0.5),
                 cases: vec![
                     crate::ops::OffsetCase {
                         selector: crate::ops::OffsetSelector::Inside,
-                        rule: "Glass".to_string(),
+                        rule: "Glass".into(),
                     },
                     crate::ops::OffsetCase {
                         selector: crate::ops::OffsetSelector::Border,
-                        rule: "Frame".to_string(),
+                        rule: "Frame".into(),
                     },
                 ],
             }],
@@ -2798,10 +4077,10 @@ mod tests {
         interp.add_rule(
             "R",
             vec![ShapeOp::Offset {
-                distance: -2.0, // 2*2.0 = 4 > 3 (sy)
+                distance: Expr::lit(-2.0), // 2*2.0 = 4 > 3 (sy)
                 cases: vec![crate::ops::OffsetCase {
                     selector: crate::ops::OffsetSelector::Inside,
-                    rule: "A".to_string(),
+                    rule: "A".into(),
                 }],
             }],
         );
@@ -2813,20 +4092,42 @@ mod tests {
     }
 
     #[test]
-    fn test_offset_positive_distance_rejected() {
+    fn test_offset_positive_distance_is_an_outset() {
+        // Positive distances grow the face (0.3): the Inside region extends
+        // 0.2 past every edge of a 4×3 face scope.
         let mut interp = Interpreter::new();
         interp.add_rule(
             "R",
             vec![ShapeOp::Offset {
-                distance: 0.2,
+                distance: Expr::lit(0.2),
                 cases: vec![crate::ops::OffsetCase {
                     selector: crate::ops::OffsetSelector::Inside,
-                    rule: "A".to_string(),
+                    rule: "A".into(),
+                }],
+            }],
+        );
+        let scope = Scope::new(Vec3::ZERO, Quat::IDENTITY, Vec3::new(4.0, 3.0, 0.0));
+        let model = interp.derive(scope, "R").unwrap();
+        assert_eq!(model.len(), 1);
+        let t = &model.terminals[0];
+        assert!((t.scope.size.x - 4.4).abs() < 1e-9);
+        assert!((t.scope.size.y - 3.4).abs() < 1e-9);
+        assert!((t.scope.position.x - -0.2).abs() < 1e-9);
+        assert!((t.scope.position.y - -0.2).abs() < 1e-9);
+        // Zero distance stays rejected.
+        let mut i2 = Interpreter::new();
+        i2.add_rule(
+            "R",
+            vec![ShapeOp::Offset {
+                distance: Expr::lit(0.0),
+                cases: vec![crate::ops::OffsetCase {
+                    selector: crate::ops::OffsetSelector::Inside,
+                    rule: "A".into(),
                 }],
             }],
         );
         assert!(matches!(
-            interp.derive(Scope::unit(), "R"),
+            i2.derive(Scope::unit(), "R"),
             Err(ShapeError::InvalidNumericValue)
         ));
     }
@@ -2839,10 +4140,10 @@ mod tests {
         interp.add_rule(
             "R",
             vec![ShapeOp::Roof {
-                config: RoofConfig::new(RoofType::Shed, 30.0),
+                spec: RoofConfig::new(RoofType::Shed, 30.0).into(),
                 cases: vec![crate::ops::RoofCase {
                     selector: RoofFaceSelector::Slope,
-                    rule: "Tiles".to_string(),
+                    rule: "Tiles".into(),
                 }],
             }],
         );
@@ -2860,15 +4161,15 @@ mod tests {
         interp.add_rule(
             "R",
             vec![ShapeOp::Roof {
-                config: RoofConfig::new(RoofType::Gable, 30.0),
+                spec: RoofConfig::new(RoofType::Gable, 30.0).into(),
                 cases: vec![
                     crate::ops::RoofCase {
                         selector: RoofFaceSelector::Slope,
-                        rule: "Tiles".to_string(),
+                        rule: "Tiles".into(),
                     },
                     crate::ops::RoofCase {
                         selector: RoofFaceSelector::GableEnd,
-                        rule: "Bricks".to_string(),
+                        rule: "Bricks".into(),
                     },
                 ],
             }],
@@ -2897,14 +4198,14 @@ mod tests {
         interp.add_rule(
             "R",
             vec![ShapeOp::Roof {
-                config: {
+                spec: crate::ops::RoofSpec::from({
                     let mut c = RoofConfig::new(RoofType::Hip, 45.0);
                     c.overhang = 0.3;
                     c
-                },
+                }),
                 cases: vec![crate::ops::RoofCase {
                     selector: RoofFaceSelector::Slope,
-                    rule: "Tiles".to_string(),
+                    rule: "Tiles".into(),
                 }],
             }],
         );
@@ -2919,10 +4220,10 @@ mod tests {
         interp.add_rule(
             "R",
             vec![ShapeOp::Roof {
-                config: RoofConfig::new(RoofType::Pyramid, 40.0),
+                spec: RoofConfig::new(RoofType::Pyramid, 40.0).into(),
                 cases: vec![crate::ops::RoofCase {
                     selector: RoofFaceSelector::Slope,
-                    rule: "Tiles".to_string(),
+                    rule: "Tiles".into(),
                 }],
             }],
         );
@@ -2952,10 +4253,10 @@ mod tests {
         interp.add_rule(
             "R",
             vec![ShapeOp::Roof {
-                config: RoofConfig::new(RoofType::Hip, 30.0),
+                spec: RoofConfig::new(RoofType::Hip, 30.0).into(),
                 cases: vec![crate::ops::RoofCase {
                     selector: RoofFaceSelector::Slope,
-                    rule: "S".to_string(),
+                    rule: "S".into(),
                 }],
             }],
         );
@@ -2997,7 +4298,7 @@ mod tests {
         interp.add_rule(
             "R",
             vec![
-                ShapeOp::Rotate(flip_y),
+                ShapeOp::Rotate(qexpr(flip_y)),
                 ShapeOp::Align {
                     local_axis: Axis::Y,
                     target: Vec3::Y,
@@ -3027,7 +4328,7 @@ mod tests {
         interp.add_rule(
             "R",
             vec![ShapeOp::Roof {
-                config: RoofConfig::new(RoofType::Shed, 0.0),
+                spec: RoofConfig::new(RoofType::Shed, 0.0).into(),
                 cases: vec![],
             }],
         );

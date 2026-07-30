@@ -48,4 +48,10 @@ pub enum ShapeError {
     InvalidRoofAngle(f64),
     #[error("Align target vector must be non-zero")]
     InvalidAlignTarget,
+    #[error("Unknown identifier '{0}' (not a parameter, attribute, or constant)")]
+    UnknownIdentifier(String),
+    #[error("Rule call arity mismatch: {0}")]
+    ArityMismatch(String),
+    #[error("Expression evaluation failed: {0}")]
+    ExprEval(String),
 }

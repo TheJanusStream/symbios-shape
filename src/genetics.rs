@@ -35,9 +35,9 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 use symbios_genetics::Genotype;
 
-use crate::interpreter::{Interpreter, WeightedVariant};
-use crate::ops::{ShapeOp, SplitSize};
-use crate::scope::Vec3;
+use crate::expr::Expr;
+use crate::interpreter::{Interpreter, RuleDef};
+use crate::ops::{RuleVariant, ShapeOp, SplitEntry, SplitSize, VariantSelector};
 
 // ── ShapeGenotype ─────────────────────────────────────────────────────────────
 
@@ -50,8 +50,10 @@ use crate::scope::Vec3;
 /// topologies differ.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ShapeGenotype {
-    /// Grammar rules: rule name → weighted variants.
-    pub rules: HashMap<String, Vec<WeightedVariant>>,
+    /// Grammar rules: rule name → definition (declared parameters + variants).
+    /// Parameter lists ride along unmutated so parameterized grammars
+    /// round-trip through evolution intact.
+    pub rules: HashMap<String, RuleDef>,
 }
 
 impl ShapeGenotype {
@@ -64,12 +66,16 @@ impl ShapeGenotype {
 
     /// Build a fresh [`Interpreter`] from this genotype.
     ///
-    /// Does **not** copy `seed`, `max_depth`, or `max_terminals` — set those
-    /// on the returned interpreter if your grammar requires non-default limits.
+    /// Does **not** copy `seed`, `max_depth`, `max_terminals`, or host
+    /// attributes — set those on the returned interpreter if your grammar
+    /// requires non-default values.
     pub fn to_interpreter(&self) -> Interpreter {
         let mut interp = Interpreter::new();
-        for (name, variants) in &self.rules {
-            interp.set_variants(name.clone(), variants.clone());
+        for (name, def) in &self.rules {
+            // Validation cannot fail here: the def came from a live
+            // interpreter (or a snapshot of one).
+            let _ =
+                interp.add_rule_variants(name.clone(), def.params.clone(), def.variants.clone());
         }
         interp
     }
@@ -106,8 +112,8 @@ impl Genotype for ShapeGenotype {
         keys.sort();
         let keys: Vec<String> = keys.into_iter().cloned().collect();
         for key in keys {
-            if let Some(variants) = self.rules.get_mut(&key) {
-                for variant in variants.iter_mut() {
+            if let Some(def) = self.rules.get_mut(&key) {
+                for variant in def.variants.iter_mut() {
                     for op in variant.ops.iter_mut() {
                         mutate_op(op, rng, rate);
                     }
@@ -132,26 +138,33 @@ impl Genotype for ShapeGenotype {
     fn crossover<R: Rng>(&self, other: &Self, rng: &mut R) -> Self {
         let mut child_rules = self.rules.clone();
 
-        for (name, self_variants) in &self.rules {
-            if let Some(other_variants) = other.rules.get(name) {
-                if self_variants.len() == other_variants.len() {
-                    let blended: Vec<WeightedVariant> = self_variants
+        for (name, self_def) in &self.rules {
+            if let Some(other_def) = other.rules.get(name) {
+                if self_def.variants.len() == other_def.variants.len() {
+                    let blended: Vec<RuleVariant> = self_def
+                        .variants
                         .iter()
-                        .zip(other_variants.iter())
+                        .zip(other_def.variants.iter())
                         .map(|(sv, ov)| crossover_variant(sv, ov, rng))
                         .collect();
-                    child_rules.insert(name.clone(), blended);
+                    child_rules.insert(
+                        name.clone(),
+                        RuleDef {
+                            params: self_def.params.clone(),
+                            variants: blended,
+                        },
+                    );
                 } else if rng.random::<f32>() < 0.5 {
-                    child_rules.insert(name.clone(), other_variants.clone());
+                    child_rules.insert(name.clone(), other_def.clone());
                 }
                 // else: keep self's rule (already cloned into child_rules)
             }
         }
 
         // Rules present only in `other` are added to the child.
-        for (name, variants) in &other.rules {
+        for (name, def) in &other.rules {
             if !child_rules.contains_key(name) {
-                child_rules.insert(name.clone(), variants.clone());
+                child_rules.insert(name.clone(), def.clone());
             }
         }
 
@@ -177,48 +190,102 @@ fn jitter<R: Rng>(rng: &mut R, rate: f32, value: f64, sigma: f64) -> f64 {
 
 // ── Per-op mutation ───────────────────────────────────────────────────────────
 
+/// Jitters an argument expression.
+///
+/// A bare literal keeps the pre-0.3 semantics exactly: jitter, then apply the
+/// op's validity clamp. A compound expression has each literal leaf jittered
+/// with the same sigma and **no** clamp — its final value depends on the
+/// evaluation context, so validity is enforced at derivation time instead
+/// (an invalid draw surfaces as a derive error / poor fitness).
+fn jitter_expr<R: Rng>(rng: &mut R, rate: f32, e: &mut Expr, sigma: f64, post: fn(f64) -> f64) {
+    if let Expr::Lit(v) = e {
+        *v = post(jitter(rng, rate, *v, sigma));
+    } else {
+        e.visit_literals_mut(&mut |v| *v = jitter(rng, rate, *v, sigma));
+    }
+}
+
 fn mutate_op<R: Rng>(op: &mut ShapeOp, rng: &mut R, rate: f32) {
     match op {
         ShapeOp::Extrude(h) => {
-            *h = jitter(rng, rate, *h, 0.5).max(0.1);
+            jitter_expr(rng, rate, h, 0.5, |v| v.max(0.1));
         }
         ShapeOp::Taper(t) => {
-            *t = jitter(rng, rate, *t, 0.1).clamp(0.0, 1.0);
+            jitter_expr(rng, rate, t, 0.1, |v| v.clamp(0.0, 1.0));
         }
         ShapeOp::Scale(v) => {
-            *v = Vec3::new(
-                jitter(rng, rate, v.x, 0.2).max(0.1),
-                jitter(rng, rate, v.y, 0.2).max(0.1),
-                jitter(rng, rate, v.z, 0.2).max(0.1),
-            );
+            for c in v.iter_mut() {
+                jitter_expr(rng, rate, c, 0.2, |x| x.max(0.1));
+            }
         }
         ShapeOp::Translate(v) => {
-            *v = Vec3::new(
-                jitter(rng, rate, v.x, 0.5),
-                jitter(rng, rate, v.y, 0.5),
-                jitter(rng, rate, v.z, 0.5),
-            );
+            for c in v.iter_mut() {
+                jitter_expr(rng, rate, c, 0.5, |x| x);
+            }
         }
-        ShapeOp::Split { slots, .. } => {
+        ShapeOp::Split { entries, .. } => {
             // Snapshot pre-mutation sums so we can prevent absolute / relative
             // sums from growing past their original totals. Without this guard
             // independent per-slot Gaussian jitter can push Σ(absolute) past
             // the scope dimension and trip `SplitOverflow` at interpret time.
-            let original_abs_sum = sum_split_size(slots, |s| matches!(s, SplitSize::Absolute(_)));
-            let original_rel_sum = sum_split_size(slots, |s| matches!(s, SplitSize::Relative(_)));
+            // Only bare-literal single slots participate — group slots and
+            // expression-valued sizes cannot be summed without a context.
+            let original_abs_sum =
+                sum_split_entries(entries, |s| matches!(s, SplitSize::Absolute(_)));
+            let original_rel_sum =
+                sum_split_entries(entries, |s| matches!(s, SplitSize::Relative(_)));
+            for entry in entries.iter_mut() {
+                match entry {
+                    SplitEntry::Slot(slot) => mutate_split_size(&mut slot.size, rng, rate),
+                    SplitEntry::Group(slots) => {
+                        for slot in slots.iter_mut() {
+                            mutate_split_size(&mut slot.size, rng, rate);
+                        }
+                    }
+                }
+            }
+            repair_split_entry_sums(entries, original_abs_sum, original_rel_sum);
+        }
+        ShapeOp::SplitArea { slots, .. } => {
             for slot in slots.iter_mut() {
                 mutate_split_size(&mut slot.size, rng, rate);
             }
-            repair_split_sums(slots, original_abs_sum, original_rel_sum);
+        }
+        ShapeOp::Fit { candidates, .. } => {
+            for c in candidates.iter_mut() {
+                jitter_expr(rng, rate, &mut c.min_size, 0.2, |v| v.max(0.0));
+            }
+        }
+        ShapeOp::Size(v) => {
+            for c in v.iter_mut() {
+                jitter_expr(rng, rate, c, 0.2, |x| x.max(0.0));
+            }
+        }
+        ShapeOp::ShapeL { front, side, .. } => {
+            jitter_expr(rng, rate, front, 0.3, |v| v.max(0.1));
+            jitter_expr(rng, rate, side, 0.3, |v| v.max(0.1));
+        }
+        ShapeOp::ShapeU {
+            front, left, right, ..
+        } => {
+            jitter_expr(rng, rate, front, 0.3, |v| v.max(0.1));
+            jitter_expr(rng, rate, left, 0.3, |v| v.max(0.1));
+            jitter_expr(rng, rate, right, 0.3, |v| v.max(0.1));
+        }
+        ShapeOp::Scatter { count, .. } => {
+            jitter_expr(rng, rate, count, 1.0, |v| v.max(0.0));
         }
         ShapeOp::Repeat { tile_sizes, .. } => {
             for ts in tile_sizes.iter_mut() {
-                *ts = jitter(rng, rate, *ts, 0.3).max(0.1);
+                jitter_expr(rng, rate, ts, 0.3, |v| v.max(0.1));
             }
         }
-        ShapeOp::Roof { config, .. } => {
-            config.pitch = jitter(rng, rate, config.pitch, 5.0).clamp(1.0, 89.0);
-            config.overhang = jitter(rng, rate, config.overhang, 0.2).clamp(0.0, 2.0);
+        ShapeOp::Roof { spec, .. } => {
+            jitter_expr(rng, rate, &mut spec.pitch, 5.0, |v| v.clamp(1.0, 89.0));
+            jitter_expr(rng, rate, &mut spec.overhang, 0.2, |v| v.clamp(0.0, 2.0));
+            if let Some(h) = &mut spec.height {
+                jitter_expr(rng, rate, h, 0.5, |v| v.max(0.1));
+            }
         }
         ShapeOp::Polygon(verts) => {
             for v in verts.iter_mut() {
@@ -226,7 +293,9 @@ fn mutate_op<R: Rng>(op: &mut ShapeOp, rng: &mut R, rate: f32) {
                 v.y = jitter(rng, rate, v.y, 0.2);
             }
         }
-        // Non-parametric ops have no float to jitter.
+        // Non-parametric ops have no float to jitter. Rotate is deliberately
+        // excluded: independent per-component quaternion jitter produces
+        // wild, rarely-useful orientations.
         ShapeOp::Rotate(_)
         | ShapeOp::Comp(_)
         | ShapeOp::Offset { .. }
@@ -237,54 +306,65 @@ fn mutate_op<R: Rng>(op: &mut ShapeOp, rng: &mut R, rate: f32) {
         | ShapeOp::Attach { .. }
         | ShapeOp::RegSnap(_)
         | ShapeOp::IfClear { .. }
-        | ShapeOp::IfOccluded { .. } => {}
+        | ShapeOp::IfOccluded { .. }
+        | ShapeOp::IfInside { .. }
+        | ShapeOp::IfTouches { .. }
+        | ShapeOp::Label(_)
+        | ShapeOp::Pick { .. }
+        | ShapeOp::Center { .. }
+        | ShapeOp::Mirror => {}
     }
 }
 
 fn mutate_split_size<R: Rng>(size: &mut SplitSize, rng: &mut R, rate: f32) {
     match size {
-        SplitSize::Absolute(v) => *v = jitter(rng, rate, *v, 0.3).max(0.1),
-        SplitSize::Relative(v) => *v = jitter(rng, rate, *v, 0.05).clamp(0.01, 1.0),
-        SplitSize::Floating(v) => *v = jitter(rng, rate, *v, 0.3).max(0.1),
+        SplitSize::Absolute(e) => jitter_expr(rng, rate, e, 0.3, |v| v.max(0.1)),
+        SplitSize::Relative(e) => jitter_expr(rng, rate, e, 0.05, |v| v.clamp(0.01, 1.0)),
+        SplitSize::Floating(e) => jitter_expr(rng, rate, e, 0.3, |v| v.max(0.1)),
     }
 }
 
-/// Sums size values of slots whose `SplitSize` matches `kind`.
-fn sum_split_size<F>(slots: &[crate::ops::SplitSlot], kind: F) -> f64
+/// Sums **bare-literal** size values of single (non-group) slots whose
+/// `SplitSize` matches `kind`. Group and expression-valued sizes are
+/// excluded (no evaluation context here).
+fn sum_split_entries<F>(entries: &[SplitEntry], kind: F) -> f64
 where
     F: Fn(&SplitSize) -> bool,
 {
-    slots
+    entries
         .iter()
+        .filter_map(SplitEntry::as_slot)
         .filter(|s| kind(&s.size))
-        .map(|s| match s.size {
-            SplitSize::Absolute(v) | SplitSize::Relative(v) | SplitSize::Floating(v) => v,
-        })
+        .filter_map(|s| s.size.expr().as_lit())
         .sum()
 }
 
 /// Prevents Split absolute / relative slot sums from growing past their
-/// pre-mutation totals. Each affected slot is scaled down proportionally,
-/// preserving the relative weights chosen by the mutation.
-fn repair_split_sums(
-    slots: &mut [crate::ops::SplitSlot],
+/// pre-mutation totals. Each affected **literal** single slot is scaled down
+/// proportionally, preserving the relative weights chosen by the mutation.
+fn repair_split_entry_sums(
+    entries: &mut [SplitEntry],
     original_abs_sum: f64,
     original_rel_sum: f64,
 ) {
-    let new_abs_sum = sum_split_size(slots, |s| matches!(s, SplitSize::Absolute(_)));
+    let new_abs_sum = sum_split_entries(entries, |s| matches!(s, SplitSize::Absolute(_)));
     if original_abs_sum > 1e-9 && new_abs_sum > original_abs_sum {
         let scale = original_abs_sum / new_abs_sum;
-        for slot in slots.iter_mut() {
-            if let SplitSize::Absolute(v) = &mut slot.size {
+        for entry in entries.iter_mut() {
+            if let SplitEntry::Slot(slot) = entry
+                && let SplitSize::Absolute(Expr::Lit(v)) = &mut slot.size
+            {
                 *v = (*v * scale).max(0.1);
             }
         }
     }
-    let new_rel_sum = sum_split_size(slots, |s| matches!(s, SplitSize::Relative(_)));
+    let new_rel_sum = sum_split_entries(entries, |s| matches!(s, SplitSize::Relative(_)));
     if original_rel_sum > 1e-9 && new_rel_sum > original_rel_sum {
         let scale = original_rel_sum / new_rel_sum;
-        for slot in slots.iter_mut() {
-            if let SplitSize::Relative(v) = &mut slot.size {
+        for entry in entries.iter_mut() {
+            if let SplitEntry::Slot(slot) = entry
+                && let SplitSize::Relative(Expr::Lit(v)) = &mut slot.size
+            {
                 *v = (*v * scale).clamp(0.01, 1.0);
             }
         }
@@ -293,11 +373,7 @@ fn repair_split_sums(
 
 // ── Per-variant crossover ─────────────────────────────────────────────────────
 
-fn crossover_variant<R: Rng>(
-    a: &WeightedVariant,
-    b: &WeightedVariant,
-    rng: &mut R,
-) -> WeightedVariant {
+fn crossover_variant<R: Rng>(a: &RuleVariant, b: &RuleVariant, rng: &mut R) -> RuleVariant {
     if same_structure(&a.ops, &b.ops) {
         let ops = a
             .ops
@@ -305,10 +381,15 @@ fn crossover_variant<R: Rng>(
             .zip(b.ops.iter())
             .map(|(ao, bo)| blend_op(ao, bo, rng))
             .collect();
-        WeightedVariant {
-            weight: blx(a.weight, b.weight, 0.5, rng).max(0.0),
-            ops,
-        }
+        // Weights blend; guard conditions are logic, not aesthetics — the
+        // child keeps parent A's selector verbatim.
+        let selector = match (&a.selector, &b.selector) {
+            (VariantSelector::Weight(wa), VariantSelector::Weight(wb)) => {
+                VariantSelector::Weight(blx(*wa, *wb, 0.5, rng).max(0.0))
+            }
+            _ => a.selector.clone(),
+        };
+        RuleVariant { selector, ops }
     } else {
         // Topologies differ — uniform crossover: pick one parent whole.
         if rng.random::<f32>() < 0.5 {
@@ -334,6 +415,18 @@ fn same_op_kind(a: &ShapeOp, b: &ShapeOp) -> bool {
             | (Translate(_), Translate(_))
             | (Scale(_), Scale(_))
             | (Split { .. }, Split { .. })
+            | (SplitArea { .. }, SplitArea { .. })
+            | (Fit { .. }, Fit { .. })
+            | (Size(_), Size(_))
+            | (Center { .. }, Center { .. })
+            | (Mirror, Mirror)
+            | (Label(_), Label(_))
+            | (IfInside { .. }, IfInside { .. })
+            | (IfTouches { .. }, IfTouches { .. })
+            | (Scatter { .. }, Scatter { .. })
+            | (Pick { .. }, Pick { .. })
+            | (ShapeL { .. }, ShapeL { .. })
+            | (ShapeU { .. }, ShapeU { .. })
             | (Repeat { .. }, Repeat { .. })
             | (Comp(_), Comp(_))
             | (I(_), I(_))
@@ -366,48 +459,85 @@ fn blx<R: Rng>(a: f64, b: f64, alpha: f64, rng: &mut R) -> f64 {
     }
 }
 
+/// Blends two argument expressions: literal-vs-literal pairs BLX-blend (with
+/// the op's validity clamp); any other pairing keeps parent A's expression.
+fn blend_expr<R: Rng>(a: &Expr, b: &Expr, rng: &mut R, post: fn(f64) -> f64) -> Expr {
+    match (a.as_lit(), b.as_lit()) {
+        (Some(x), Some(y)) => Expr::Lit(post(blx(x, y, 0.5, rng))),
+        _ => a.clone(),
+    }
+}
+
+fn blend_expr3<R: Rng>(
+    a: &[Expr; 3],
+    b: &[Expr; 3],
+    rng: &mut R,
+    post: fn(f64) -> f64,
+) -> [Expr; 3] {
+    [
+        blend_expr(&a[0], &b[0], rng, post),
+        blend_expr(&a[1], &b[1], rng, post),
+        blend_expr(&a[2], &b[2], rng, post),
+    ]
+}
+
 fn blend_op<R: Rng>(a: &ShapeOp, b: &ShapeOp, rng: &mut R) -> ShapeOp {
     match (a, b) {
         (ShapeOp::Extrude(ha), ShapeOp::Extrude(hb)) => {
-            ShapeOp::Extrude(blx(*ha, *hb, 0.5, rng).max(0.1))
+            ShapeOp::Extrude(blend_expr(ha, hb, rng, |v| v.max(0.1)))
         }
         (ShapeOp::Taper(ta), ShapeOp::Taper(tb)) => {
-            ShapeOp::Taper(blx(*ta, *tb, 0.5, rng).clamp(0.0, 1.0))
+            ShapeOp::Taper(blend_expr(ta, tb, rng, |v| v.clamp(0.0, 1.0)))
         }
-        (ShapeOp::Scale(va), ShapeOp::Scale(vb)) => ShapeOp::Scale(Vec3::new(
-            blx(va.x, vb.x, 0.5, rng).max(0.1),
-            blx(va.y, vb.y, 0.5, rng).max(0.1),
-            blx(va.z, vb.z, 0.5, rng).max(0.1),
-        )),
-        (ShapeOp::Translate(va), ShapeOp::Translate(vb)) => ShapeOp::Translate(Vec3::new(
-            blx(va.x, vb.x, 0.5, rng),
-            blx(va.y, vb.y, 0.5, rng),
-            blx(va.z, vb.z, 0.5, rng),
-        )),
+        (ShapeOp::Scale(va), ShapeOp::Scale(vb)) => {
+            ShapeOp::Scale(blend_expr3(va, vb, rng, |v| v.max(0.1)))
+        }
+        (ShapeOp::Translate(va), ShapeOp::Translate(vb)) => {
+            ShapeOp::Translate(blend_expr3(va, vb, rng, |v| v))
+        }
         (
             ShapeOp::Split {
                 axis,
-                slots: slots_a,
+                entries: entries_a,
                 snap,
             },
-            ShapeOp::Split { slots: slots_b, .. },
+            ShapeOp::Split {
+                entries: entries_b, ..
+            },
         ) => {
-            // Blend slot sizes pairwise; keep rules, axis and snap binding from parent A.
-            let slots = if slots_a.len() == slots_b.len() {
-                slots_a
+            // Blend sizes pairwise where the entry structure matches; keep
+            // rules, axis, snap and any group structure from parent A.
+            let entries = if entries_a.len() == entries_b.len() {
+                entries_a
                     .iter()
-                    .zip(slots_b.iter())
-                    .map(|(sa, sb)| crate::ops::SplitSlot {
-                        size: blend_split_size(&sa.size, &sb.size, rng),
-                        rule: sa.rule.clone(),
+                    .zip(entries_b.iter())
+                    .map(|(ea, eb)| match (ea, eb) {
+                        (SplitEntry::Slot(sa), SplitEntry::Slot(sb)) => {
+                            SplitEntry::Slot(crate::ops::SplitSlot {
+                                size: blend_split_size(&sa.size, &sb.size, rng),
+                                rule: sa.rule.clone(),
+                            })
+                        }
+                        (SplitEntry::Group(ga), SplitEntry::Group(gb)) if ga.len() == gb.len() => {
+                            SplitEntry::Group(
+                                ga.iter()
+                                    .zip(gb.iter())
+                                    .map(|(sa, sb)| crate::ops::SplitSlot {
+                                        size: blend_split_size(&sa.size, &sb.size, rng),
+                                        rule: sa.rule.clone(),
+                                    })
+                                    .collect(),
+                            )
+                        }
+                        _ => ea.clone(),
                     })
                     .collect()
             } else {
-                slots_a.clone()
+                entries_a.clone()
             };
             ShapeOp::Split {
                 axis: *axis,
-                slots,
+                entries,
                 snap: snap.clone(),
             }
         }
@@ -421,10 +551,10 @@ fn blend_op<R: Rng>(a: &ShapeOp, b: &ShapeOp, rng: &mut R) -> ShapeOp {
                 tile_sizes: tsb, ..
             },
         ) => {
-            let blended: Vec<f64> = if tsa.len() == tsb.len() {
+            let blended: Vec<Expr> = if tsa.len() == tsb.len() {
                 tsa.iter()
                     .zip(tsb.iter())
-                    .map(|(a, b)| blx(*a, *b, 0.5, rng).max(0.1))
+                    .map(|(a, b)| blend_expr(a, b, rng, |v| v.max(0.1)))
                     .collect()
             } else {
                 tsa.clone()
@@ -435,12 +565,12 @@ fn blend_op<R: Rng>(a: &ShapeOp, b: &ShapeOp, rng: &mut R) -> ShapeOp {
                 rule: rule.clone(),
             }
         }
-        (ShapeOp::Roof { config: ca, cases }, ShapeOp::Roof { config: cb, .. }) => {
-            let mut config = ca.clone();
-            config.pitch = blx(ca.pitch, cb.pitch, 0.5, rng).clamp(1.0, 89.0);
-            config.overhang = blx(ca.overhang, cb.overhang, 0.5, rng).clamp(0.0, 2.0);
+        (ShapeOp::Roof { spec: sa, cases }, ShapeOp::Roof { spec: sb, .. }) => {
+            let mut spec = sa.clone();
+            spec.pitch = blend_expr(&sa.pitch, &sb.pitch, rng, |v| v.clamp(1.0, 89.0));
+            spec.overhang = blend_expr(&sa.overhang, &sb.overhang, rng, |v| v.clamp(0.0, 2.0));
             ShapeOp::Roof {
-                config,
+                spec,
                 cases: cases.clone(),
             }
         }
@@ -452,13 +582,13 @@ fn blend_op<R: Rng>(a: &ShapeOp, b: &ShapeOp, rng: &mut R) -> ShapeOp {
 fn blend_split_size<R: Rng>(a: &SplitSize, b: &SplitSize, rng: &mut R) -> SplitSize {
     match (a, b) {
         (SplitSize::Absolute(va), SplitSize::Absolute(vb)) => {
-            SplitSize::Absolute(blx(*va, *vb, 0.5, rng).max(0.1))
+            SplitSize::Absolute(blend_expr(va, vb, rng, |v| v.max(0.1)))
         }
         (SplitSize::Relative(va), SplitSize::Relative(vb)) => {
-            SplitSize::Relative(blx(*va, *vb, 0.5, rng).clamp(0.01, 1.0))
+            SplitSize::Relative(blend_expr(va, vb, rng, |v| v.clamp(0.01, 1.0)))
         }
         (SplitSize::Floating(va), SplitSize::Floating(vb)) => {
-            SplitSize::Floating(blx(*va, *vb, 0.5, rng).max(0.1))
+            SplitSize::Floating(blend_expr(va, vb, rng, |v| v.max(0.1)))
         }
         // Mixed SplitSize kinds: keep parent A's.
         _ => a.clone(),
@@ -471,6 +601,7 @@ fn blend_split_size<R: Rng>(a: &SplitSize, b: &SplitSize, rng: &mut R) -> SplitS
 mod tests {
     use super::*;
     use crate::grammar::parse_ops;
+    use crate::scope::Vec3;
     use rand::SeedableRng;
     use rand_pcg::Pcg64;
 
@@ -569,8 +700,8 @@ mod tests {
         // Mutate at rate 1.0 many times — Extrude must stay > 0.1.
         for _ in 0..500 {
             dna.mutate(&mut rng, 1.0);
-            let h = match &dna.rules["R"][0].ops[0] {
-                ShapeOp::Extrude(h) => *h,
+            let h = match &dna.rules["R"].variants[0].ops[0] {
+                ShapeOp::Extrude(h) => h.as_lit().unwrap(),
                 _ => panic!("expected Extrude"),
             };
             assert!(h >= 0.1, "Extrude height {h} < 0.1");

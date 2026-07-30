@@ -14,14 +14,20 @@ fn footprint() -> Scope {
 
 fn run_roof(config: RoofConfig, cases: Vec<RoofCase>) -> Vec<symbios_shape::model::Terminal> {
     let mut interp = Interpreter::new();
-    interp.add_rule("Lot", vec![ShapeOp::Roof { config, cases }]);
+    interp.add_rule(
+        "Lot",
+        vec![ShapeOp::Roof {
+            spec: config.into(),
+            cases,
+        }],
+    );
     interp.derive(footprint(), "Lot").unwrap().terminals
 }
 
 fn case(selector: RoofFaceSelector, rule: &str) -> RoofCase {
     RoofCase {
         selector,
-        rule: rule.to_string(),
+        rule: rule.into(),
     }
 }
 
@@ -37,13 +43,14 @@ fn flat_roof_has_one_panel() {
 }
 
 #[test]
-fn shed_roof_has_three_panels() {
+fn shed_roof_has_four_panels() {
+    // 0.3 added the high back wall (`Back` selector) for sawtooth northlights.
     let t = run_roof(
         RoofConfig::new(RoofType::Shed, 30.0),
         vec![case(RoofFaceSelector::All, "Tile")],
     );
     // 1 slope + 2 triangular gable ends.
-    assert_eq!(t.len(), 3);
+    assert_eq!(t.len(), 4);
 }
 
 #[test]

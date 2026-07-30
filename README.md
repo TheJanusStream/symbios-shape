@@ -5,423 +5,311 @@ Esri CityEngine. Define procedural building rules as text or Rust code; derive
 a flat list of oriented mesh instances ready for any renderer.
 
 ```text
-Lot  --> Extrude(15) Split(Y) { 3: Ground | ~1: Floor | 2: Roof }
-Floor --> Repeat(X, 2.5) { Window }
-Roof  --> Taper(0.75) I("RoofMesh")
+attr Floors = 4
+Lot    --> Extrude(Floors * 3.2) Split(Y) { 3: Ground | ~1: Body | 2: Roof }
+Body   --> Comp(Faces) { Side: Facade }
+Facade --> Split(X) { 1: Corner | { 0.6: Pier | ~1: Bay }* | 1: Corner }
+Bay    --> when(scope.x < 1.1): Wall | else: Pick("win") { 70% WinA | 30% WinB }
+Roof   --> Roof(Gable, height=2.5, ridge=X) { Slope: Tiles | GableEnd: Wall }
 ```
 
 ## Features
 
-- **All core CGA ops** — `Extrude`, `Split`, `Repeat`, `Comp(Faces)`, `Taper`,
-  `Scale`, `Translate`, `Rotate`, `Align`, `Offset`, `Roof`, `Attach`, `I`, `Mat`
+- **All core CGA ops** — `Extrude`, `Split`, `Repeat`, `Comp(Faces|Edges)`,
+  `Taper`, `Scale`, `Translate`, `Rotate`, `Align`, `Offset` (inset *and*
+  outset), `Roof`, `Attach`, `I`, `Mat`, `Polygon`, `Size`, `Center`,
+  `Mirror`
+- **An expression language in every numeric argument** — arithmetic,
+  comparisons, `&&`/`||`/`!`, `rand(min, max)`, `floor`/`ceil`/`rint`/`abs`/
+  `sqrt`/`pow`/`clamp`/`min`/`max`, plus the built-in variables `scope.x/y/z`,
+  `split.i`, `split.n`, and `depth`
+- **Rule parameters and guards** — `Spire(n) --> when(n == 0): I("finial") |
+  else: … Spire(n - 1)`; call arguments work at every successor position
+- **Stochastic rules with per-shape seed streams** — `70% A | 30% B | else: C`,
+  reproducible per seed, queue-order independent, and editing one subtree
+  re-rolls *only* that subtree
+- **Rhythm, fit, and area splits** — `{ pier | window }*` groups tile between
+  fixed bookends; `Fit(X)` takes the first candidate that fits; `SplitArea`
+  divides by target areas
+- **Footprint carving** — `ShapeL` / `ShapeU` deliver courtyard and wing
+  plans as rectangular scopes plus a remainder
 - **15 roof types** — Pyramid, Shed, Gable, Hip, Flat, OpenGable, BoxGable,
-  PyramidHip, Butterfly, MShaped, Gambrel, Mansard, Saltbox, Jerkinhead, DutchGable
-- **Three split modes** — absolute (`3:`), relative (`'0.3:`), floating (`~1:`)
-- **Stochastic rules** — `70% BrickFacade | 30% GlassFacade` with reproducible
-  seeded RNG
-- **Implicit terminals** — unknown rule names resolve to `I(rule_name)` without
-  an explicit `I(...)` op
-- **Material propagation** — `Mat("Brick")` stamps a material that flows through
-  all branching ops to the final `Terminal`
-- **Rich face profiles** — `FaceProfile` describes each terminal's cross-section
-  (Rectangle, Taper, Triangle, Trapezoid, Polygon) for accurate mesh generation
-- **Genetic evolution** — `ShapeGenotype` wraps the rule table for use with
-  `symbios-genetics` algorithms (mutation, BLX-α crossover)
-- **Spatial queries** — `ShapeModel::query()` returns a `TerminalQuery` for
-  OBB-vs-OBB overlap tests; `obb_overlap(&a, &b)` is also exposed directly
-- **Lightweight** — depends on `glam` (math), `nom` (parsing), `rand`
-  (stochastic rules), `thiserror` (errors), `serde` (round-trip), and
-  `symbios-genetics` (evolution); no engine or runtime required
-- **DoS-hardened** — bounded queue, depth, terminal, and identifier limits
+  PyramidHip, Butterfly, MShaped, Gambrel, Mansard, Saltbox, Jerkinhead,
+  DutchGable — with `height=` (shared ridge lines across mixed-width wings),
+  `ridge=X|Z` orientation control, fascia bands, and a `Back` northlight
+  face on `Shed`
+- **Labelled & graded occlusion** — `Label("chimneys")` classes terminals;
+  `IfClear("chimneys")`, `IfOccluded`, `IfInside`, `IfTouches` gate rules on
+  precise spatial relations
+- **Coordination** — `Pick("key") { 60% A | 40% B }` resolves once per
+  derivation: every floor picks the same window variant
+- **Scatter** — `Scatter(Top, 12) { Bush }` seed-stable point scopes over a
+  face or through a volume
+- **Grammar statements** — `attr` (host-overridable knobs), `const`, and
+  `style … extends …` override sets; hosts call `set_attr` / `set_style`
+- **Snap-lines & material propagation** — `RegSnap` + `Split(snap=…)`;
+  `Mat("Brick", 1800)` flows to terminals and computes mass properties
+- **Genetic evolution** — `ShapeGenotype` wraps the rule table for
+  `symbios-genetics` (literal-leaf mutation, BLX-α crossover)
+- **DoS-hardened** — bounded queue, depth, terminal, expression, and
+  identifier limits
 
 ## Installation
 
 ```toml
 [dependencies]
-symbios-shape = "0.2"
+symbios-shape = "0.3"
 ```
 
 ## Quick Start
 
 ```rust
 use symbios_shape::{Interpreter, Scope, Vec3, Quat};
-use symbios_shape::grammar::parse_ops;
+use symbios_shape::grammar::parse_statement;
 
 let mut interp = Interpreter::new();
-
-interp.add_rule("Lot",    parse_ops("Extrude(12) Split(Y) { 3: Ground | ~1: Floor | 2: Roof }").unwrap());
-interp.add_rule("Ground", parse_ops(r#"I("GroundFloor")"#).unwrap());
-interp.add_rule("Floor",  parse_ops(r#"I("UpperFloor")"#).unwrap());
-interp.add_rule("Roof",   parse_ops(r#"Taper(0.8) I("Roof")"#).unwrap());
+for line in [
+    "attr Floors = 3",
+    r#"Lot    --> Extrude(Floors * 3.2) Split(Y) { 3: Ground | ~1: Floor | 2: Roof }"#,
+    r#"Ground --> I("GroundFloor")"#,
+    r#"Floor  --> I("UpperFloor")"#,
+    r#"Roof   --> Taper(0.8) I("Roof")"#,
+] {
+    interp.add_statement(parse_statement(line).unwrap()).unwrap();
+}
+interp.seed = 42;                       // reproducible derivation
+interp.set_attr("Floors", 5.0);         // host override, no grammar edit
 
 // XZ footprint — Y is set by Extrude
 let footprint = Scope::new(Vec3::ZERO, Quat::IDENTITY, Vec3::new(10.0, 0.0, 10.0));
 let model = interp.derive(footprint, "Lot").unwrap();
 
-println!("{} terminals", model.len()); // 3
 for t in &model.terminals {
-    println!("  {} @ {:?}", t.mesh_id, t.scope.position);
+    println!("{} @ {:?}", t.mesh_id, t.scope.position);
 }
 ```
 
-## Grammar Syntax
+`parse_rule` / `add_grammar_rule` remain for rule-only hosts, and
+`add_rule` / `add_weighted_rules` / `add_rule_def` / `add_rule_variants`
+cover programmatic construction.
 
-### Operations
+## Expressions
 
-| Op        | Syntax                                                          | Description                                                                  |
-|-----------|-----------------------------------------------------------------|------------------------------------------------------------------------------|
-| Extrude   | `Extrude(h)`                                                    | Set Y size to `h` (h > 0)                                                    |
-| Taper     | `Taper(t)`                                                      | Pyramidal taper, t ∈ [0, 1]                                                  |
-| Scale     | `Scale(x, y, z)`                                                | Multiply scope size (all > 0)                                                |
-| Translate | `Translate(x, y, z)`                                            | Shift origin in local space                                                  |
-| Rotate    | `Rotate(w, x, y, z)`                                            | Apply quaternion rotation                                                    |
-| Align     | `Align(Y, Up)`                                                  | Rotate so local axis points at world direction                               |
-| Split     | `Split(Y) { 3: A \| ~1: B \| '0.2: C }`                         | Divide along axis (see Snap-aware Split below)                               |
-| Repeat    | `Repeat(X, 2.5) { Window }` or `Repeat(X, [2, 1.5, 3]) { Bay }` | Tile along axis, stretch to fill                                             |
-| Comp      | `Comp(Faces) { Top: R \| Side: R \| Bottom: R }`                | Decompose into face scopes                                                   |
-| Offset    | `Offset(-0.2) { Inside: R \| Border: R }`                       | Inset a 2D face scope                                                        |
-| Roof      | `Roof(Gable, 30) { Slope: R \| GableEnd: R }`                   | Generate roof geometry                                                       |
-| Attach    | `Attach(Up) { Surface: R }`                                     | Project a scope onto a sloped face                                           |
-| I         | `I("MeshId")` or `I(MeshId)`                                    | Emit terminal                                                                |
-| Mat       | `Mat("Brick")` or `Mat("Brick", 1800)`                          | Set material (id, optional density kg/m³)                                    |
-| Polygon   | `Polygon((0,0), (4,0), (4,2), (2,2), (2,4), (0,4))`             | Stamp a polygon FaceProfile on next terminal                                 |
-| RegSnap   | `RegSnap("bays")`                                               | Register the 6 face planes of the current scope as snap-planes under a label |
-| IfClear   | `IfClear { Window }`                                            | Invoke rule only if no terminal occludes the scope (OBB test)                |
-| IfOccluded| `IfOccluded { Patch }`                                          | Invoke rule only if a terminal occludes the scope                            |
-| Rule ref  | `RuleName`                                                      | Delegate to another rule                                                     |
-
-### Split Sizes
-
-| Prefix   | Mode     | Meaning                               |
-|----------|----------|---------------------------------------|
-| *(none)* | Absolute | Fixed world-unit size                 |
-| `'`      | Relative | Fraction of total scope dimension     |
-| `~`      | Floating | Proportional share of remaining space |
-
-Floating slots divide the space left after all absolute and relative slots are
-placed. Example: `Split(Y) { 3: Base | ~1: Mid | ~2: Top }` on a 9m scope →
-Base=3m, Mid=2m, Top=4m.
-
-### Repeat
-
-Tiles a scope along an axis. The tile-size argument can be either a single
-positive float (uniform tile) or a bracketed list (cycled pattern):
+Every numeric argument position accepts an expression, evaluated per shape
+at derivation time:
 
 ```text
-Repeat(X, 2.5) { Window }            # uniform tiles
-Repeat(X, [2, 1.5, 3]) { Bay }       # cycle pattern: 2, 1.5, 3, 2, 1.5, 3, …
+Extrude(rand(8, 14))                       # stochastic dimensions
+Split(Y) { scope.y / 4: Base | ~1: Rest }  # scope-adaptive sizes
+Scale(scope.x * 0.5, 1, 1)
+Bay(split.i)                               # call arguments
 ```
 
-The pattern is appended greedily — the next tile from the cycle is added while
-it still fits — then **all** placed tiles are scaled by the same factor
-`total / Σ(placed)` so the cycle fills the scope exactly with no gap and no
-overshoot. A 1-element list `[t]` is identical to the legacy uniform form.
+| Element | Forms |
+|---|---|
+| Operators | `+ - * / %`, `== != < <= > >=`, `&& \|\| !` (booleans are `0.0` / `1.0`) |
+| Functions | `rand()` `rand(max)` `rand(min, max)`, `floor` `ceil` `rint` `abs` `sqrt` `pow` `clamp` `min` `max` |
+| Variables | `scope.x` `scope.y` `scope.z` (current extents), `split.i` `split.n` (position in the last Split/Repeat), `depth`, plus any parameter, `attr`, or `const` name |
 
-### Named Rules
+Failures are loud: division by zero, non-finite results, unknown names, and
+inverted ranges abort the derivation with a descriptive `ShapeError`.
+
+`rand(..)` draws from the **shape's own seed stream**, forked from its
+parent's along the derivation path. Consequences: the same seed always
+derives the same model; queue order is irrelevant; and editing the rules of
+one wing re-rolls that wing alone.
+
+## Rules
 
 ```text
 # Deterministic
 Lot --> Extrude(10) Split(Y) { ~1: Floor | 2: Roof }
 
-# Stochastic (weights need not sum to 100)
-Facade --> 70% BrickWall | 30% GlassCurtain
+# Stochastic (weights are percentages; `else:` takes the remainder)
+Facade --> 70% BrickWall | else: GlassCurtain
+
+# Guarded (top-down; first true guard wins; `else:` is the fallback)
+Bay --> when(scope.x < 1.2): Wall | when(split.i == 0): CornerBay | else: WindowBay
+
+# Parameterized (+ recursion with a guard base case)
+Spire(n) --> when(n == 0): I("finial") | else: Extrude(scope.y * 0.7) Next(n)
+Next(n)  --> Spire(n - 1)
 ```
 
-### Comp Face Selectors
+Weighted and guarded variants cannot mix within one rule. A guarded rule
+with no matching guard and no `else` derives nothing.
 
-`Top`, `Bottom`, `Front`, `Back`, `Left`, `Right`, `Side` (all four sides),
-`All` or `_` (catch-all). Each face scope is oriented so local **Z** points
-along the outward normal.
+**`NIL`** is a reserved rule name that vanishes its shape — legal in any
+successor position: `Split(X) { ~1: Wall | 0.4: NIL | ~1: Wall }`,
+`50% Balcony | 50% NIL`.
 
-### Align
-
-Rotates the scope so that a local axis points in a world direction (shortest-arc
-rotation). Named targets: `Up`, `Down`, `Right`, `Left`, `Forward`, `Back`.
+### Statements
 
 ```text
-Align(Y, Up)         # local Y → world up
-Align(Z, Forward)    # local Z → world forward (0,0,-1)
+attr Floors = 4                    # host-overridable knob
+const FloorH = 3.2                 # fixed named value
+style Poor { Floors = 2 }          # named attr override set
+style Rich extends Poor { Floors = 6 }
 ```
 
-### Offset
+Declaration values must be constant expressions. Effective precedence when
+an expression reads a name: **rule parameters → host `set_attr` → active
+`set_style` → `attr` default → `const`.**
 
-Insets a 2D face scope, producing an `Inside` rectangle and four `Border`
-strips. The distance must be negative (inset). Rejects if the inset exceeds
-half the scope dimension.
+## Grammar Syntax
 
-```text
-Offset(-0.2) { Inside: Glass | Border: Frame }
-```
+### Operations
 
-Selectors: `Inside`, `Border`, `All`.
+| Op | Syntax | Description |
+|---|---|---|
+| Extrude | `Extrude(h)` | Set Y size (footprints) or push a face outward |
+| Taper | `Taper(t)` | Pyramidal taper, t ∈ [0, 1] |
+| Size | `Size(x, y, z)` | Absolute scope size (CGA `s()`); `0` flattens an axis |
+| Center | `Center(XZ)` | Recentre masked axes within the rule-entry bounds |
+| Scale | `Scale(x, y, z)` | Multiply scope size (all > 0) |
+| Translate | `Translate(x, y, z)` | Shift origin in local space |
+| Rotate | `Rotate(w, x, y, z)` | Apply quaternion rotation |
+| Align | `Align(Y, Up)` | Rotate so local axis points at a world direction |
+| Mirror | `Mirror(X)` | Flip the pending face profile across its centre line |
+| Split | `Split(Y) { 3: A \| ~1: B \| '0.2: C }` | Divide along an axis (abs / floating `~` / relative `'`) |
+| — rhythm | `Split(X) { 1: End \| { 0.6: Pier \| ~1: Win }* \| 1: End }` | The group tiles to fill; floats absorb leftover, else copies stretch |
+| SplitArea | `SplitArea(X) { 30: Lot \| ~1: Rest }` | Split by target areas (X/Z only) |
+| Fit | `Fit(X) { 2.2: Door \| 1.2: Win \| 0: Wall }` | First candidate whose minimum extent fits |
+| Repeat | `Repeat(X, 2.5) { Window }` / `Repeat(X, [2, 1.5]) { Bay }` | Tile along an axis, stretch to fill |
+| Comp | `Comp(Faces) { Top: R \| Side: R }` | Face scopes, local Z = outward normal |
+| — edges | `Comp(Edges) { Vertical: Post \| Top: Coping }` | Zero-thickness edge scopes, local X along the edge |
+| Offset | `Offset(-0.2) { Inside: R \| Border: R }` | Inset (negative) or outset (positive) a face |
+| ShapeL | `ShapeL(4, 3) { Shape: Wing \| Remainder: Court }` | Carve an L plan (Shape = two boxes) |
+| ShapeU | `ShapeU(4, 3, 3) { Shape: Range \| Remainder: Court }` | Carve a U plan (Shape = three boxes) |
+| Roof | `Roof(Gable, 30) { Slope: R \| GableEnd: R }` | Parametric roof (see below) |
+| Attach | `Attach(Up) { Surface: R }` | Project a scope onto a sloped face |
+| Scatter | `Scatter(Top, 12) { Bush }` | Seed-stable points on a face / in a volume (≤ 1024) |
+| I | `I("MeshId")` | Emit terminal |
+| Mat | `Mat("Brick")` / `Mat("Brick", 1800)` | Set material (+ density → mass properties) |
+| Label | `Label("chimneys")` | Stamp an occlusion class on this branch's terminals |
+| IfClear | `IfClear { R }` / `IfClear("class") { R }` | Only if no (matching) terminal overlaps |
+| IfOccluded | `IfOccluded { R }` / with label | Only if a (matching) terminal overlaps |
+| IfInside | `IfInside("mass") { R }` | Only if fully inside one terminal |
+| IfTouches | `IfTouches("walls") { R }` | Only on surface contact (no interpenetration) |
+| Pick | `Pick("key") { 60% A \| 40% B }` | Derivation-coherent choice, same key → same pick |
+| Polygon | `Polygon((0,0), (1,0), (1,0.4))` | Stamp a polygonal profile — **normalized [0,1]² coords** |
+| RegSnap | `RegSnap("bays")` | Register the scope's six face planes as snap-planes |
+| Rule ref | `Name` / `Name(arg, …)` | Delegate to another rule |
+
+Comments (`// line`, `/* block */`) are legal anywhere whitespace is. Op
+keywords match at word boundaries — rule names like `Inner` or `Sized`
+never collide with `I(` or `Size(`.
 
 ### Roof
 
-Generates roof geometry above a volume scope. Supports 15 roof types with
-configurable pitch, overhang, secondary pitch, ridge offset, fascia depth, and
-tier height.
-
 ```text
 Roof(Gable, 30) { Slope: Tiles | GableEnd: Bricks }
-Roof(Hip, 30, 0.5) { Slope: Tiles }
+Roof(Hip, 30, 0.5) { Slope: Tiles }                          # 0.5 = overhang
 Roof(Gambrel, 45, 20) { LowerSlope: Shingles | UpperSlope: Tiles }
-Roof(Saltbox, 45, offset=0.3) { Slope: Tiles | GableEnd: Bricks }
-Roof(DutchGable, 45, tier=0.7) { Slope: Tiles | GableEnd: Bricks }
+Roof(Gable, height=2.5) { Slope: Tiles | GableEnd: Wall }    # byHeight
+Roof(Gable, 35, ridge=Z) { Slope: Tiles | GableEnd: Wall }   # force ridge axis
+Roof(Shed, 40) { Slope: Metal | Back: NorthLight }           # sawtooth glazing
+Roof(Mansard, 60, secondary=20, tier=0.4) { LowerSlope: P | UpperSlope: T }
 Roof(Hip, 30, fascia=0.3) { Slope: Tiles | Fascia: Board }
-Roof(Mansard, 60, secondary=20, tier=0.4) { LowerSlope: Plaster | UpperSlope: Tiles }
 ```
 
-Positional args:
-
-- `Roof(<type>, <pitch>)` — pitch in degrees, open interval `(0°, 90°)`.
-- `Roof(<type>, <pitch>, <overhang>)` — for all types except Gambrel/Mansard.
-- `Roof(<Gambrel|Mansard>, <pitch>, <secondary_pitch>)` — Gambrel/Mansard
-  consume the third positional as the secondary (shallower) pitch.
-
-Named args (any order, comma-separated, override positionals):
-
-- `overhang=N` — eave overhang in world units (default `0`).
-- `offset=N` — ridge offset fraction for `Saltbox` (default `0.5`).
-- `tier=N` — pitch-break height fraction for `Gambrel`, `Mansard`,
-  `Jerkinhead`, `DutchGable` (each type uses its own default if unset).
-- `fascia=N` — vertical fascia band depth below each perimeter eave.
-- `secondary=N` — secondary pitch in degrees, for `Gambrel` / `Mansard`.
-
-Roof types: `Pyramid`, `Shed`, `Gable`, `Hip`, `Flat`, `OpenGable`, `BoxGable`,
-`PyramidHip`, `Butterfly`, `MShaped`, `Gambrel`, `Mansard`, `Saltbox`,
-`Jerkinhead`, `DutchGable`.
+Named args (any order, overriding positionals): `overhang=`, `offset=`
+(Saltbox ridge, default 0.5), `tier=`, `fascia=`, `secondary=`, `height=`
+(rise in world units; replaces pitch — mixed-width wings sharing one height
+meet at the same ridge line; Shed measures over its full depth), `ridge=X|Z`
+(honoured by the gable family, Gambrel, Saltbox, Jerkinhead, DutchGable; the
+hip family derives its ridge from the footprint). The second positional is
+the **secondary pitch** for Gambrel/Mansard and the **overhang** for every
+other type.
 
 Face selectors: `Slope`, `GableEnd`, `LowerSlope`, `UpperSlope`, `HipEnd`,
-`ValleySlope`, `OuterSlope`, `InnerSlope`, `Fascia`, `All`.
+`ValleySlope`, `OuterSlope`, `InnerSlope`, `Fascia`, `Back` (Shed), `All`/`_`.
 
-#### Fascia
+### Occlusion & snap-lines (BFS-order caveat)
 
-When `fascia=N` (or `RoofConfig::fascia_depth = N`) is set with `N > 0`, a
-vertical fascia band of depth `N` is generated below each perimeter eave.
-One fascia panel per slope panel whose lower edge sits at the perimeter eave;
-the fascia faces horizontally outward. Supported on `Gable`, `Hip`, `Pyramid`,
-`PyramidHip`, `Shed`, `BoxGable`, `OpenGable`, `Saltbox`, `Jerkinhead`,
-`DutchGable`, `Gambrel`, `Mansard`, and the outer slopes of `MShaped`.
-`Flat` and `Butterfly` produce no fascia panels (no horizontal perimeter eave).
+`RegSnap`/`Split(snap=…)` and the `If*` conditionals consult the derivation
+state **at the moment they fire**. Structure grammars so the shapes being
+tested against derive first — one or two rules of indirection on the testing
+branch is the standard idiom.
 
-### Polygon
-
-Stamps an explicit polygonal `FaceProfile` on the next terminal in the rule —
-the same override mechanism that `Taper(t)` uses. Vertices are 2-D `(x, y)`
-points in the scope's local floor plane (XZ), measured in world units; the
-renderer triangulates and extrudes along the local Y axis.
-
-```text
-Polygon((0,0), (4,0), (4,2), (2,2), (2,4), (0,4)) I("Mass")
-```
-
-Useful for L-shaped, T-shaped, or otherwise non-rectangular footprints. Capped
-at 256 vertices; minimum 3.
-
-### Snap-lines (`RegSnap` + `Split(snap=...)`)
-
-`RegSnap("label")` records all six face planes of the current scope into the
-[`ShapeModel::snap_planes`](src/model.rs) registry under the given label. A
-snap-aware `Split` reads that registry and shifts its interior boundaries to
-the nearest matching plane along its split axis when within tolerance.
-
-```text
-GroundLeft --> RegSnap("bays") I("LeftFloor")           # registers planes
-Upper      --> Split(X, snap="bays") { 4.5: Bay | 5.5: Bay }    # snaps to bays
-Upper      --> Split(X, snap="bays", tol=0.5) { … }     # explicit tolerance
-```
-
-Default `tol` is **5%** of the split axis length. The snap match requires the
-plane normal to be parallel (within ~25°) to the split axis, and the plane to
-fall within `tol` world units of the resolved boundary; on a hit, the
-boundary moves to the plane and the two adjacent slot widths absorb the
-offset (slot total is preserved).
-
-**BFS-order caveat**: a snap-aware `Split` only sees planes registered by
-rules already drained from the queue. If you want Upper bays to snap to
-Ground bay edges, structure the grammar so Upper (or its ancestors) reach
-their snap-aware Split *after* Ground's bay rules execute their `RegSnap`
-— e.g. add one rule of indirection on Upper.
-
-### Occlusion query (`IfClear` / `IfOccluded`)
-
-Both ops invoke a sub-rule conditionally based on whether the current scope
-overlaps any already-emitted terminal. The overlap test is a true OBB-vs-OBB
-check via the Separating Axis Theorem (handles rotated and thin face scopes).
-
-```text
-Window --> IfClear { WindowMesh }    # only if no terminal occludes the scope
-Patch  --> IfOccluded { PatchMesh }  # only if a terminal does occlude
-```
-
-The query is also exposed on `ShapeModel` for post-derivation use:
+## Rust API highlights
 
 ```rust
-let q = model.query();
-if q.overlaps(&candidate_scope) { /* ... */ }
-for hit in q.overlapping(&candidate_scope) { /* ... */ }
-```
-
-The `IfClear` / `IfOccluded` ops consult the model **at the moment they are
-processed** — same BFS-order caveat as snap-lines: structural elements must
-be derived before the conditional ops that depend on them.
-
-### Mat
-
-Sets the material on the next terminal. The material carries an asset
-identifier and an optional mass density in kg/m³. When density is supplied,
-the interpreter computes [`MassProperties`](#mass-properties) for every
-terminal stamped with this material.
-
-```text
-Mat("Brick")          # id only — no density, no mass properties
-Mat("Brick", 1800)    # id + density (kg/m³)
-```
-
-### Mass properties
-
-Each `Terminal` has an optional `mass_properties: Option<MassProperties>`
-populated when its material has a density. `MassProperties` carries:
-
-- `mass` (kg) — `density × volume` of the terminal's solid form.
-- `centroid` (`Vec3`) — world-frame centre of mass.
-- `inertia` (`Option<DMat3>`) — moment-of-inertia tensor about the centroid
-  in the world frame, in kg·m². Closed-form is implemented for `Rectangle`,
-  `Triangle`, `Trapezoid`, and `Polygon` profiles. `Taper(t)` populates mass
-  and centroid (frustum formulas) but leaves inertia `None`.
-
-Mass propagates correctly through `Split`, `Comp`, and `Repeat` because
-`Mat(...)` is recorded on the work item before branching, then re-applied to
-each child terminal. Downstream consumers (e.g. `bevy_symbios_shape`) can
-read `mass_properties` directly for physics, LOD, and IK without
-recomputing volumes.
-
-### Attach
-
-Projects a new horizontal scope onto a sloped face for attaching dormers or
-surface details. The resulting scope sits on the face with its Y axis aligned to
-the specified world direction.
-
-```text
-Attach(Up) { Surface: DormerMass }
-```
-
-Selectors: `Surface`, `All`.
-
-## Rust API
-
-### Deterministic rules
-
-```rust
-interp.add_rule("Floor", parse_ops("Repeat(X, 2.5) { Window }").unwrap());
-```
-
-### Stochastic rules
-
-```rust
-interp.add_weighted_rules("Facade", vec![
-    (70.0, parse_ops("BrickWall").unwrap()),
-    (30.0, parse_ops("GlassWall").unwrap()),
-]).unwrap();
-
-interp.seed = 42; // reproducible derivation
+let mut interp = Interpreter::new();
+interp.add_statement(parse_statement("attr Wear = 0.3")?)?;   // text statements
+interp.add_grammar_rule(parse_rule("Lot --> Extrude(9) I(\"Mass\")")?)?;
+interp.add_rule_def("Box", vec!["h".into()],                   // programmatic params
+    vec![(1.0, parse_ops("Extrude(h) I(\"Mass\")")?)])?;
+interp.set_attr("Wear", 0.8);                                  // host override
+interp.set_style("Poor")?;                                     // style select
+interp.seed = 7;
+let model = interp.derive(footprint, "Lot")?;
 ```
 
 ### Output
 
-`derive` returns a `ShapeModel` containing a `Vec<Terminal>` and any
-`SnapPlane`s registered along the way:
+`derive` returns a `ShapeModel`:
 
 ```rust
 pub struct ShapeModel {
     pub terminals: Vec<Terminal>,
-    pub snap_planes: Vec<SnapPlane>,  // populated by RegSnap("…")
+    pub snap_planes: Vec<SnapPlane>,
 }
 
 pub struct Terminal {
     pub scope: Scope,                            // OBB: position, rotation, size
-    pub mesh_id: String,                         // asset to spawn
+    pub mesh_id: String,
     pub face_profile: FaceProfile,               // Rectangle, Taper, Triangle, Trapezoid, Polygon
-    pub material: Option<Material>,              // id + optional density
-    pub mass_properties: Option<MassProperties>, // populated when material has density
-}
-
-pub struct Material {
-    pub id: String,
-    pub density: Option<f64>,  // kg/m³ — drives MassProperties when Some
-}
-
-pub struct MassProperties {
-    pub mass: f64,                       // kg (world-frame)
-    pub centroid: Vec3,                  // world-frame centre of mass
-    pub inertia: Option<glam::DMat3>,    // about centroid, kg·m² (None for Taper profile)
+    pub material: Option<Material>,
+    pub mass_properties: Option<MassProperties>, // when material has density
+    pub label: Option<String>,                   // set by Label("…")
 }
 ```
 
-`FaceProfile` describes each terminal's 2D cross-section for mesh generation:
-
-| Variant                             | Description                                  |
-|-------------------------------------|----------------------------------------------|
-| `Rectangle`                         | Full rectangular face (default)              |
-| `Taper(t)`                          | Legacy tapered prism (0 = box, 1 = pyramid)  |
-| `Triangle { peak_offset }`          | Triangular face (0.5 = symmetric gable)      |
-| `Trapezoid { top_width, offset_x }` | Trapezoidal face (hip roof slopes)           |
-| `Polygon(Vec<DVec2>)`               | Arbitrary polygon (straight skeleton output) |
+`model.query()` exposes OBB overlap tests (`TerminalQuery`), and
+`obb_overlap(&a, &b)` is a free function.
 
 ## Safety Limits
 
-The engine enforces hard caps to prevent runaway grammars:
+| Limit | Default |
+|---|---|
+| Max derivation depth | 64 |
+| Max work queue / terminals | 100 000 |
+| Max ops per rule | 1 024 |
+| Max split slots / rule args / variants | 256 / 16 / 64 |
+| Max flattened split children (rhythm) | 4 096 |
+| Max scatter points per op | 1 024 |
+| Max expression nodes / depth | 512 / 64 |
 
-| Limit                          | Default  |
-|--------------------------------|----------|
-| Max derivation depth           | 64       |
-| Max work queue size            | 100 000  |
-| Max terminals                  | 100 000  |
-| Max ops per rule               | 1 024    |
-| Max split slots                | 256      |
-| Max comp cases                 | 32       |
-| Max rule variants (stochastic) | 64       |
-| Max identifier length          | 64 chars |
-
-Exceeding a limit returns `Err(ShapeError::CapacityOverflow)` or
-`Err(ShapeError::DepthLimitExceeded)` rather than panicking.
+Exceeding a limit returns a structured `ShapeError` rather than panicking.
 
 ## Genetic Evolution
 
-The `genetics` module provides `ShapeGenotype`, a wrapper around the rule table
-that implements `symbios_genetics::Genotype`. Plug it into any
-`symbios-genetics` algorithm (SimpleGA, NSGA-II, MAP-Elites) to evolve
-procedural building grammars.
+`genetics::ShapeGenotype` wraps the rule table (parameters included) for
+`symbios-genetics` algorithms. Mutation jitters **literal leaves** only —
+bare literals keep validity clamps; compound expressions re-validate at
+derivation. Guard conditions and `Pick` weights are treated as logic, not
+aesthetics, and pass through crossover unblended.
 
-```rust
-use symbios_shape::genetics::ShapeGenotype;
-use symbios_genetics::Genotype;
-use rand::SeedableRng;
-use rand_pcg::Pcg64;
+## Migrating from 0.2
 
-let dna = ShapeGenotype::from_interpreter(&interp);
-let mut rng = Pcg64::seed_from_u64(42);
-
-let mut child = dna.clone();
-child.mutate(&mut rng, 0.3);           // Gaussian jitter on parametric floats
-let offspring = dna.crossover(&child, &mut rng);  // BLX-α blending
-```
+Grammar text from 0.2 parses unchanged. API changes: op fields hold
+`Expr`/`RuleCall` (literals via `Expr::lit`, names via `"Name".into()`),
+`Split` uses `entries`, `Roof` takes a `RoofSpec` (`RoofConfig::from` bridges
+numeric configs), `WeightedVariant` → `RuleVariant`, and `Terminal` gained
+`label`. Derivations **reshuffle once**: per-shape seed streams change which
+variant a given seed picks (structure is unaffected). Non-finite argument
+values now report `ShapeError::ExprEval`.
 
 ## Architecture
 
-- **OBB scopes** — all geometry is Oriented Bounding Boxes; no mesh boolean ops
-- **BFS queue** — breadth-first expansion; depth is tracked per work item.
-  Both `RegSnap` / `Split(snap=...)` and `IfClear` / `IfOccluded` consult
-  the derivation state at the moment they fire, so structural rules must
-  drain from the queue before any rule that depends on them
-- **Pure derivation** — the engine produces a `ShapeModel` (a flat list of
-  terminals plus the snap planes recorded during the run); rendering is the
-  caller's responsibility
-- **Spatial query view** — `model.query()` returns a `TerminalQuery` for OBB
-  overlap tests against the emitted terminals; `obb_overlap(&a, &b)` is also
-  exposed as a free function for ad-hoc checks
-- **Serde support** — `Scope`, `ShapeOp`, `ShapeModel`, and all sub-types
-  implement `Serialize`/`Deserialize`
+- **OBB scopes** — all geometry is oriented bounding boxes; no mesh booleans
+- **BFS queue** — breadth-first expansion; per-shape RNG states fork along
+  the ancestry path (SplitMix64), so results are queue-order independent
+- **Pure derivation** — the engine produces a `ShapeModel`; rendering is the
+  caller's responsibility (see `bevy_symbios_shape`)
+- **Serde support** — scopes, ops, models, and sub-types round-trip;
+  pre-0.3 `Terminal` payloads deserialize (the `label` field defaults)
 
 ## License
 

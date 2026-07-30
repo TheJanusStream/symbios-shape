@@ -27,12 +27,13 @@ use nom::{
 };
 
 use crate::error::ShapeError;
+use crate::expr::{Expr, MAX_EXPR_NODES, parse_expr};
 use crate::ops::{
-    AttachCase, AttachSelector, Axis, CompFaceCase, CompTarget, FaceSelector, OffsetCase,
-    OffsetSelector, RoofCase, RoofConfig, RoofFaceSelector, RoofType, ShapeOp, SplitSize,
-    SplitSlot,
+    AttachCase, AttachSelector, Axis, CarveCase, CarveSelector, CompFaceCase, CompTarget,
+    FaceSelector, FitCandidate, OffsetCase, OffsetSelector, RoofCase, RoofFaceSelector, RoofSpec,
+    RoofType, RuleCall, RuleVariant, ShapeOp, SplitEntry, SplitSize, SplitSlot, VariantSelector,
 };
-use crate::scope::{Quat, Vec3};
+use crate::scope::Vec3;
 
 // Safety limits (DoS protection)
 const MAX_SPLIT_SLOTS: usize = 256;
@@ -43,10 +44,12 @@ const MAX_IDENTIFIER_LEN: usize = 64;
 /// Without this cap an attacker can force unbounded `Vec` allocations in
 /// `split_top_level_pipe` before any derivation-time guards can fire.
 pub const MAX_VARIANTS: usize = 64;
+/// Maximum number of call arguments on a rule reference (`Foo(a, b, …)`).
+pub const MAX_RULE_ARGS: usize = 16;
 
 // ── Whitespace & comments ────────────────────────────────────────────────────
 
-fn space_or_comment<'a, E: nom::error::ParseError<&'a str>>(
+pub(crate) fn space_or_comment<'a, E: nom::error::ParseError<&'a str>>(
     input: &'a str,
 ) -> IResult<&'a str, (), E> {
     let comment = alt((
@@ -82,7 +85,7 @@ fn is_ident_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-fn identifier(input: &str) -> IResult<&str, &str> {
+pub(crate) fn identifier(input: &str) -> IResult<&str, &str> {
     let original = input;
     let (input, s) = take_while1(is_ident_char).parse(input)?;
     if !s.chars().next().map(is_ident_start).unwrap_or(false) {
@@ -116,6 +119,67 @@ fn rule_name(input: &str) -> IResult<&str, String> {
     .parse(input)
 }
 
+/// Consumes `kw` only when NOT followed by an identifier character — `I(`
+/// matches, `Inner` falls through softly so the rule-reference fallback can
+/// claim it. Without this any rule name sharing an op keyword's prefix dies
+/// on the op parser's fatal `cut`.
+fn keyword<'a>(
+    kw: &'static str,
+) -> impl FnMut(&'a str) -> IResult<&'a str, &'a str, Error<&'a str>> {
+    move |input: &'a str| {
+        let (rest, m) = tag::<_, _, Error<&str>>(kw).parse(input)?;
+        if rest.chars().next().is_some_and(is_ident_char) {
+            return Err(nom::Err::Error(Error::new(input, ErrorKind::Tag)));
+        }
+        Ok((rest, m))
+    }
+}
+
+/// Parses an argument expression, enforcing the [`MAX_EXPR_NODES`] cap.
+/// Every numeric argument position in the grammar routes through this.
+fn arg_expr(input: &str) -> IResult<&str, Expr> {
+    let (rest, e) = parse_expr(input)?;
+    if e.node_count() > MAX_EXPR_NODES {
+        return Err(nom::Err::Failure(Error::new(input, ErrorKind::TooLarge)));
+    }
+    Ok((rest, e))
+}
+
+/// Parses a rule reference with optional call arguments:
+/// `Bay`, `"My Rule"`, or `Tier(depth + 1, 3)`.
+///
+/// Quoted names accept arguments too. The argument list is capped at
+/// [`MAX_RULE_ARGS`].
+fn parse_rule_call(input: &str) -> IResult<&str, RuleCall> {
+    let (input, name) = rule_name(input)?;
+    // Optional argument list. A bare reference is the common case.
+    let Ok((mut rem, _)) = ws::<_, _, Error<&str>>(c_char('(')).parse(input) else {
+        return Ok((input, RuleCall::new(name)));
+    };
+    let mut args = Vec::new();
+    if let Ok((after, _)) = ws::<_, _, Error<&str>>(c_char(')')).parse(rem) {
+        return Ok((after, RuleCall::with_args(name, args)));
+    }
+    loop {
+        let (after_arg, arg) = arg_expr(rem)?;
+        args.push(arg);
+        if args.len() > MAX_RULE_ARGS {
+            return Err(nom::Err::Failure(Error::new(
+                after_arg,
+                ErrorKind::TooLarge,
+            )));
+        }
+        if let Ok((after, _)) = ws::<_, _, Error<&str>>(c_char(',')).parse(after_arg) {
+            rem = after;
+            continue;
+        }
+        let (after, _) = cut(ws(c_char(')'))).parse(after_arg)?;
+        rem = after;
+        break;
+    }
+    Ok((rem, RuleCall::with_args(name, args)))
+}
+
 // ── Axis ─────────────────────────────────────────────────────────────────────
 
 fn parse_axis(input: &str) -> IResult<&str, Axis> {
@@ -127,62 +191,66 @@ fn parse_axis(input: &str) -> IResult<&str, Axis> {
     .parse(input)
 }
 
-// ── Vec3 / Quat literals ──────────────────────────────────────────────────────
+// ── Vec3 / Quat expression tuples ────────────────────────────────────────────
 
-/// Parses `(x, y, z)`.
-fn parse_vec3(input: &str) -> IResult<&str, Vec3> {
+/// Parses `(x, y, z)` where each component is an argument expression.
+fn parse_expr3(input: &str) -> IResult<&str, [Expr; 3]> {
     let (input, _) = ws(c_char('(')).parse(input)?;
-    let (input, x) = ws(finite_float).parse(input)?;
+    let (input, x) = arg_expr(input)?;
     let (input, _) = ws(c_char(',')).parse(input)?;
-    let (input, y) = ws(finite_float).parse(input)?;
+    let (input, y) = arg_expr(input)?;
     let (input, _) = ws(c_char(',')).parse(input)?;
-    let (input, z) = ws(finite_float).parse(input)?;
+    let (input, z) = arg_expr(input)?;
     let (input, _) = ws(c_char(')')).parse(input)?;
-    Ok((input, Vec3::new(x, y, z)))
+    Ok((input, [x, y, z]))
 }
 
-/// Parses `(w, x, y, z)` — grammar syntax uses (w,x,y,z); glam DQuat stores (x,y,z,w).
-fn parse_quat(input: &str) -> IResult<&str, Quat> {
+/// Parses `(w, x, y, z)` — grammar order is (w,x,y,z); evaluation converts to
+/// glam's (x,y,z,w) and normalizes. When all four components are literals the
+/// degenerate-quaternion check runs at parse time for early feedback.
+fn parse_expr4(input: &str) -> IResult<&str, [Expr; 4]> {
     let (input, _) = ws(c_char('(')).parse(input)?;
-    let (input, w) = ws(finite_float).parse(input)?;
+    let (input, w) = arg_expr(input)?;
     let (input, _) = ws(c_char(',')).parse(input)?;
-    let (input, x) = ws(finite_float).parse(input)?;
+    let (input, x) = arg_expr(input)?;
     let (input, _) = ws(c_char(',')).parse(input)?;
-    let (input, y) = ws(finite_float).parse(input)?;
+    let (input, y) = arg_expr(input)?;
     let (input, _) = ws(c_char(',')).parse(input)?;
-    let (input, z) = ws(finite_float).parse(input)?;
+    let (input, z) = arg_expr(input)?;
     let (input, _) = ws(c_char(')')).parse(input)?;
-    // glam requires unit quaternions; normalize the user-supplied values.
-    // Reject degenerate (near-zero) inputs that cannot be normalized.
-    let len_sq = x * x + y * y + z * z + w * w;
-    // Also reject overflow: components like 1e160 are finite but len_sq = INFINITY.
-    if !len_sq.is_finite() || len_sq < 1e-12 {
-        return Err(nom::Err::Failure(Error::new(input, ErrorKind::Verify)));
+    if let (Some(wv), Some(xv), Some(yv), Some(zv)) =
+        (w.as_lit(), x.as_lit(), y.as_lit(), z.as_lit())
+    {
+        let len_sq = xv * xv + yv * yv + zv * zv + wv * wv;
+        if !len_sq.is_finite() || len_sq < 1e-12 {
+            return Err(nom::Err::Failure(Error::new(input, ErrorKind::Verify)));
+        }
     }
-    // glam DQuat::from_xyzw takes (x, y, z, w)
-    Ok((input, Quat::from_xyzw(x, y, z, w).normalize()))
+    Ok((input, [w, x, y, z]))
 }
 
 // ── Split sizes ───────────────────────────────────────────────────────────────
 
-/// `~2.5` → `Floating(2.5)`, `'0.5` → `Relative(0.5)`, `2.5` → `Absolute(2.5)`
+/// `~2.5` → `Floating`, `'0.5` → `Relative`, `2.5` / `scope.x - 4` → `Absolute`.
+/// Sizes are expressions; the interpreter validates the evaluated values.
 fn parse_split_size(input: &str) -> IResult<&str, SplitSize> {
-    alt((
-        map(preceded(c_char('~'), ws(finite_float)), SplitSize::Floating),
-        map(
-            preceded(c_char('\''), ws(finite_float)),
-            SplitSize::Relative,
-        ),
-        map(ws(finite_float), SplitSize::Absolute),
-    ))
-    .parse(input)
+    if let Ok((rest, _)) = c_char::<_, Error<&str>>('~').parse(input) {
+        let (rest, e) = arg_expr(rest)?;
+        return Ok((rest, SplitSize::Floating(e)));
+    }
+    if let Ok((rest, _)) = c_char::<_, Error<&str>>('\'').parse(input) {
+        let (rest, e) = arg_expr(rest)?;
+        return Ok((rest, SplitSize::Relative(e)));
+    }
+    let (rest, e) = arg_expr(input)?;
+    Ok((rest, SplitSize::Absolute(e)))
 }
 
-/// `~1.0: Floor` or `2.0: Roof`
+/// `~1.0: Floor` or `2.0: Roof(depth + 1)`
 fn parse_split_slot(input: &str) -> IResult<&str, SplitSlot> {
     let (input, size) = ws(parse_split_size).parse(input)?;
     let (input, _) = ws(c_char(':')).parse(input)?;
-    let (input, rule) = ws(rule_name).parse(input)?;
+    let (input, rule) = ws(parse_rule_call).parse(input)?;
     Ok((input, SplitSlot { size, rule }))
 }
 
@@ -193,57 +261,58 @@ fn parse_comp_face_case(input: &str) -> IResult<&str, CompFaceCase> {
     let selector = FaceSelector::parse(sel_str)
         .ok_or_else(|| nom::Err::Failure(Error::new(input, ErrorKind::Tag)))?;
     let (input, _) = ws(c_char(':')).parse(input)?;
-    let (input, rule) = ws(rule_name).parse(input)?;
+    let (input, rule) = ws(parse_rule_call).parse(input)?;
     Ok((input, CompFaceCase { selector, rule }))
 }
 
 // ── Individual operations ─────────────────────────────────────────────────────
 
 fn parse_extrude(input: &str) -> IResult<&str, ShapeOp> {
-    let (input, _) = tag("Extrude").parse(input)?;
-    let (input, h) = cut(delimited(
-        ws(c_char('(')),
-        ws(finite_float),
-        ws(c_char(')')),
-    ))
-    .parse(input)?;
-    if h <= 0.0 {
+    let (input, _) = keyword("Extrude")(input)?;
+    let (input, h) = cut(delimited(ws(c_char('(')), arg_expr, ws(c_char(')')))).parse(input)?;
+    // Early feedback for literal arguments; expression results are validated
+    // at derivation time.
+    if let Some(v) = h.as_lit()
+        && v <= 0.0
+    {
         return Err(nom::Err::Failure(Error::new(input, ErrorKind::Verify)));
     }
     Ok((input, ShapeOp::Extrude(h)))
 }
 
 fn parse_taper(input: &str) -> IResult<&str, ShapeOp> {
-    let (input, _) = tag("Taper").parse(input)?;
-    let (input, amount) = cut(delimited(
-        ws(c_char('(')),
-        ws(finite_float),
-        ws(c_char(')')),
-    ))
-    .parse(input)?;
-    if !(0.0..=1.0).contains(&amount) {
+    let (input, _) = keyword("Taper")(input)?;
+    let (input, amount) =
+        cut(delimited(ws(c_char('(')), arg_expr, ws(c_char(')')))).parse(input)?;
+    if let Some(v) = amount.as_lit()
+        && !(0.0..=1.0).contains(&v)
+    {
         return Err(nom::Err::Failure(Error::new(input, ErrorKind::Verify)));
     }
     Ok((input, ShapeOp::Taper(amount)))
 }
 
 fn parse_rotate(input: &str) -> IResult<&str, ShapeOp> {
-    let (input, _) = tag("Rotate").parse(input)?;
-    let (input, q) = cut(ws(parse_quat)).parse(input)?;
+    let (input, _) = keyword("Rotate")(input)?;
+    let (input, q) = cut(ws(parse_expr4)).parse(input)?;
     Ok((input, ShapeOp::Rotate(q)))
 }
 
 fn parse_translate(input: &str) -> IResult<&str, ShapeOp> {
-    let (input, _) = tag("Translate").parse(input)?;
-    let (input, v) = cut(ws(parse_vec3)).parse(input)?;
+    let (input, _) = keyword("Translate")(input)?;
+    let (input, v) = cut(ws(parse_expr3)).parse(input)?;
     Ok((input, ShapeOp::Translate(v)))
 }
 
 fn parse_scale(input: &str) -> IResult<&str, ShapeOp> {
-    let (input, _) = tag("Scale").parse(input)?;
-    let (input, v) = cut(ws(parse_vec3)).parse(input)?;
-    if v.x <= 0.0 || v.y <= 0.0 || v.z <= 0.0 {
-        return Err(nom::Err::Failure(Error::new(input, ErrorKind::Verify)));
+    let (input, _) = keyword("Scale")(input)?;
+    let (input, v) = cut(ws(parse_expr3)).parse(input)?;
+    for c in &v {
+        if let Some(lit) = c.as_lit()
+            && lit <= 0.0
+        {
+            return Err(nom::Err::Failure(Error::new(input, ErrorKind::Verify)));
+        }
     }
     Ok((input, ShapeOp::Scale(v)))
 }
@@ -288,15 +357,9 @@ fn parse_split_snap(input: &str) -> IResult<&str, Option<crate::ops::SnapBinding
     ))
 }
 
-fn parse_split(input: &str) -> IResult<&str, ShapeOp> {
-    let (input, _) = tag("Split").parse(input)?;
-    // After the "Split" keyword is consumed, any argument error is fatal.
-    let (input, _) = cut(ws(c_char('('))).parse(input)?;
-    let (input, axis) = cut(ws(parse_axis)).parse(input)?;
-    let (input, snap) = parse_split_snap(input)?;
-    let (input, _) = cut(ws(c_char(')'))).parse(input)?;
-    let (input, _) = cut(ws(c_char('{'))).parse(input)?;
-    // Bounded list: cap allocation before it happens (DoS guard).
+/// Parses a rhythm group `{ slot | slot }*` inside a `Split` body.
+fn parse_split_group(input: &str) -> IResult<&str, Vec<SplitSlot>> {
+    let (input, _) = ws(c_char('{')).parse(input)?;
     let (mut remaining, first) = cut(ws(parse_split_slot)).parse(input)?;
     let mut slots = vec![first];
     loop {
@@ -309,9 +372,49 @@ fn parse_split(input: &str) -> IResult<&str, ShapeOp> {
         let Ok((after_sep, _)) = ws::<_, _, Error<&str>>(c_char('|')).parse(remaining) else {
             break;
         };
-        match ws(parse_split_slot).parse(after_sep) {
-            Ok((after_item, slot)) => {
-                slots.push(slot);
+        let (after_item, slot) = cut(ws(parse_split_slot)).parse(after_sep)?;
+        slots.push(slot);
+        remaining = after_item;
+    }
+    let (remaining, _) = cut(ws(c_char('}'))).parse(remaining)?;
+    let (remaining, _) = cut(ws(c_char('*'))).parse(remaining)?;
+    Ok((remaining, slots))
+}
+
+/// One `Split` entry: a rhythm group or a single slot.
+fn parse_split_entry(input: &str) -> IResult<&str, SplitEntry> {
+    if input.trim_start().starts_with('{') {
+        let (rest, group) = parse_split_group(input)?;
+        return Ok((rest, SplitEntry::Group(group)));
+    }
+    let (rest, slot) = parse_split_slot(input)?;
+    Ok((rest, SplitEntry::Slot(slot)))
+}
+
+fn parse_split(input: &str) -> IResult<&str, ShapeOp> {
+    let (input, _) = keyword("Split")(input)?;
+    // After the "Split" keyword is consumed, any argument error is fatal.
+    let (input, _) = cut(ws(c_char('('))).parse(input)?;
+    let (input, axis) = cut(ws(parse_axis)).parse(input)?;
+    let (input, snap) = parse_split_snap(input)?;
+    let (input, _) = cut(ws(c_char(')'))).parse(input)?;
+    let (input, _) = cut(ws(c_char('{'))).parse(input)?;
+    // Bounded list: cap allocation before it happens (DoS guard).
+    let (mut remaining, first) = cut(ws(parse_split_entry)).parse(input)?;
+    let mut entries = vec![first];
+    loop {
+        if entries.len() >= MAX_SPLIT_SLOTS {
+            return Err(nom::Err::Failure(Error::new(
+                remaining,
+                ErrorKind::TooLarge,
+            )));
+        }
+        let Ok((after_sep, _)) = ws::<_, _, Error<&str>>(c_char('|')).parse(remaining) else {
+            break;
+        };
+        match ws(parse_split_entry).parse(after_sep) {
+            Ok((after_item, entry)) => {
+                entries.push(entry);
                 remaining = after_item;
             }
             Err(nom::Err::Failure(e)) => return Err(nom::Err::Failure(e)),
@@ -322,50 +425,234 @@ fn parse_split(input: &str) -> IResult<&str, ShapeOp> {
         }
     }
     let (remaining, _) = ws(c_char('}')).parse(remaining)?;
-    Ok((remaining, ShapeOp::Split { axis, slots, snap }))
+    // One rhythm group per split keeps allocation predictable.
+    if entries
+        .iter()
+        .filter(|e| matches!(e, SplitEntry::Group(_)))
+        .count()
+        > 1
+    {
+        return Err(nom::Err::Failure(Error::new(remaining, ErrorKind::Verify)));
+    }
+    Ok((
+        remaining,
+        ShapeOp::Split {
+            axis,
+            entries,
+            snap,
+        },
+    ))
+}
+
+/// `SplitArea(X) { 30: Lot | ~1: Rest }` — split by target areas.
+fn parse_split_area(input: &str) -> IResult<&str, ShapeOp> {
+    let (input, _) = keyword("SplitArea")(input)?;
+    let (input, _) = cut(ws(c_char('('))).parse(input)?;
+    let (input, axis) = cut(ws(parse_axis)).parse(input)?;
+    if axis == Axis::Y {
+        return Err(nom::Err::Failure(Error::new(input, ErrorKind::Verify)));
+    }
+    let (input, _) = cut(ws(c_char(')'))).parse(input)?;
+    let (input, _) = cut(ws(c_char('{'))).parse(input)?;
+    let (mut remaining, first) = cut(ws(parse_split_slot)).parse(input)?;
+    let mut slots = vec![first];
+    loop {
+        if slots.len() >= MAX_SPLIT_SLOTS {
+            return Err(nom::Err::Failure(Error::new(
+                remaining,
+                ErrorKind::TooLarge,
+            )));
+        }
+        let Ok((after_sep, _)) = ws::<_, _, Error<&str>>(c_char('|')).parse(remaining) else {
+            break;
+        };
+        let (after_item, slot) = cut(ws(parse_split_slot)).parse(after_sep)?;
+        slots.push(slot);
+        remaining = after_item;
+    }
+    let (remaining, _) = ws(c_char('}')).parse(remaining)?;
+    Ok((remaining, ShapeOp::SplitArea { axis, slots }))
+}
+
+/// `Fit(X) { 2.2: DoorBay | 1.2: WinBay | 0: Wall }` — first candidate whose
+/// minimum extent fits the scope wins the whole scope.
+fn parse_fit(input: &str) -> IResult<&str, ShapeOp> {
+    let (input, _) = keyword("Fit")(input)?;
+    let (input, _) = cut(ws(c_char('('))).parse(input)?;
+    let (input, axis) = cut(ws(parse_axis)).parse(input)?;
+    let (input, _) = cut(ws(c_char(')'))).parse(input)?;
+    let (input, _) = cut(ws(c_char('{'))).parse(input)?;
+    let mut candidates = Vec::new();
+    let mut remaining = input;
+    loop {
+        if candidates.len() >= MAX_SPLIT_SLOTS {
+            return Err(nom::Err::Failure(Error::new(
+                remaining,
+                ErrorKind::TooLarge,
+            )));
+        }
+        let (after_min, min_size) = cut(ws(arg_expr)).parse(remaining)?;
+        let (after_colon, _) = cut(ws(c_char(':'))).parse(after_min)?;
+        let (after_rule, rule) = cut(ws(parse_rule_call)).parse(after_colon)?;
+        candidates.push(FitCandidate { min_size, rule });
+        if let Ok((after_sep, _)) = ws::<_, _, Error<&str>>(c_char('|')).parse(after_rule) {
+            remaining = after_sep;
+            continue;
+        }
+        remaining = after_rule;
+        break;
+    }
+    let (remaining, _) = cut(ws(c_char('}'))).parse(remaining)?;
+    Ok((remaining, ShapeOp::Fit { axis, candidates }))
 }
 
 /// `RegSnap("label")` — registers all six face planes of the current scope.
 fn parse_reg_snap(input: &str) -> IResult<&str, ShapeOp> {
-    let (input, _) = tag("RegSnap").parse(input)?;
+    let (input, _) = keyword("RegSnap")(input)?;
     let (input, _) = cut(ws(c_char('('))).parse(input)?;
     let (input, label) = cut(ws(rule_name)).parse(input)?;
     let (input, _) = cut(ws(c_char(')'))).parse(input)?;
     Ok((input, ShapeOp::RegSnap(label)))
 }
 
-/// `IfClear { Rule }` — invokes `Rule` only when no terminal occludes the scope.
-fn parse_if_clear(input: &str) -> IResult<&str, ShapeOp> {
-    let (input, _) = tag("IfClear").parse(input)?;
-    let (input, _) = cut(ws(c_char('{'))).parse(input)?;
-    let (input, rule) = cut(ws(rule_name)).parse(input)?;
-    let (input, _) = cut(ws(c_char('}'))).parse(input)?;
-    Ok((input, ShapeOp::IfClear { rule }))
+/// Optional `("label")` filter between an occlusion keyword and its brace.
+fn parse_occlusion_label(input: &str) -> IResult<&str, Option<String>> {
+    let Ok((rest, _)) = ws::<_, _, Error<&str>>(c_char('(')).parse(input) else {
+        return Ok((input, None));
+    };
+    let (rest, label) = cut(ws(rule_name)).parse(rest)?;
+    let (rest, _) = cut(ws(c_char(')'))).parse(rest)?;
+    Ok((rest, Some(label)))
 }
 
-/// `IfOccluded { Rule }` — invokes `Rule` only when the scope **is** occluded.
-fn parse_if_occluded(input: &str) -> IResult<&str, ShapeOp> {
-    let (input, _) = tag("IfOccluded").parse(input)?;
+/// Shared body for the four occlusion conditionals.
+fn parse_occlusion_body(input: &str) -> IResult<&str, (RuleCall, Option<String>)> {
+    let (input, label) = parse_occlusion_label(input)?;
     let (input, _) = cut(ws(c_char('{'))).parse(input)?;
-    let (input, rule) = cut(ws(rule_name)).parse(input)?;
+    let (input, rule) = cut(ws(parse_rule_call)).parse(input)?;
     let (input, _) = cut(ws(c_char('}'))).parse(input)?;
-    Ok((input, ShapeOp::IfOccluded { rule }))
+    Ok((input, (rule, label)))
+}
+
+/// `IfClear { Rule }` / `IfClear("label") { Rule }`.
+fn parse_if_clear(input: &str) -> IResult<&str, ShapeOp> {
+    let (input, _) = keyword("IfClear")(input)?;
+    let (input, (rule, label)) = parse_occlusion_body(input)?;
+    Ok((input, ShapeOp::IfClear { rule, label }))
+}
+
+/// `IfOccluded { Rule }` / `IfOccluded("label") { Rule }`.
+fn parse_if_occluded(input: &str) -> IResult<&str, ShapeOp> {
+    let (input, _) = keyword("IfOccluded")(input)?;
+    let (input, (rule, label)) = parse_occlusion_body(input)?;
+    Ok((input, ShapeOp::IfOccluded { rule, label }))
+}
+
+/// `IfInside { Rule }` / `IfInside("label") { Rule }`.
+fn parse_if_inside(input: &str) -> IResult<&str, ShapeOp> {
+    let (input, _) = keyword("IfInside")(input)?;
+    let (input, (rule, label)) = parse_occlusion_body(input)?;
+    Ok((input, ShapeOp::IfInside { rule, label }))
+}
+
+/// `IfTouches { Rule }` / `IfTouches("label") { Rule }`.
+fn parse_if_touches(input: &str) -> IResult<&str, ShapeOp> {
+    let (input, _) = keyword("IfTouches")(input)?;
+    let (input, (rule, label)) = parse_occlusion_body(input)?;
+    Ok((input, ShapeOp::IfTouches { rule, label }))
+}
+
+/// `Label("chimneys")` — stamps an occlusion label on this branch.
+fn parse_label(input: &str) -> IResult<&str, ShapeOp> {
+    let (input, _) = keyword("Label")(input)?;
+    let (input, _) = cut(ws(c_char('('))).parse(input)?;
+    let (input, label) = cut(ws(rule_name)).parse(input)?;
+    let (input, _) = cut(ws(c_char(')'))).parse(input)?;
+    Ok((input, ShapeOp::Label(label)))
+}
+
+/// `Pick("key") { 60% A | 40% B }` — derivation-coherent weighted choice.
+fn parse_pick(input: &str) -> IResult<&str, ShapeOp> {
+    let (input, _) = keyword("Pick")(input)?;
+    let (input, _) = cut(ws(c_char('('))).parse(input)?;
+    let (input, key) = cut(ws(rule_name)).parse(input)?;
+    let (input, _) = cut(ws(c_char(')'))).parse(input)?;
+    let (input, _) = cut(ws(c_char('{'))).parse(input)?;
+    let mut choices = Vec::new();
+    let mut remaining = input;
+    loop {
+        if choices.len() >= MAX_VARIANTS {
+            return Err(nom::Err::Failure(Error::new(
+                remaining,
+                ErrorKind::TooLarge,
+            )));
+        }
+        let (after_w, w) = cut(ws(parse_weight_prefix)).parse(remaining)?;
+        if !w.is_finite() || w < 0.0 {
+            return Err(nom::Err::Failure(Error::new(after_w, ErrorKind::Verify)));
+        }
+        let (after_rule, rule) = cut(ws(parse_rule_call)).parse(after_w)?;
+        choices.push((w / 100.0, rule));
+        if let Ok((after_sep, _)) = ws::<_, _, Error<&str>>(c_char('|')).parse(after_rule) {
+            remaining = after_sep;
+            continue;
+        }
+        remaining = after_rule;
+        break;
+    }
+    let (remaining, _) = cut(ws(c_char('}'))).parse(remaining)?;
+    Ok((remaining, ShapeOp::Pick { key, choices }))
+}
+
+/// `Scatter(Top, 12) { Bush }` / `Scatter(Volume, n * 2) { Mote }`.
+fn parse_scatter(input: &str) -> IResult<&str, ShapeOp> {
+    let (input, _) = keyword("Scatter")(input)?;
+    let (input, _) = cut(ws(c_char('('))).parse(input)?;
+    let (input, kind) = cut(ws(identifier)).parse(input)?;
+    let volume = match kind {
+        "Top" | "top" => false,
+        "Volume" | "volume" => true,
+        _ => return Err(nom::Err::Failure(Error::new(input, ErrorKind::Tag))),
+    };
+    let (input, _) = cut(ws(c_char(','))).parse(input)?;
+    let (input, count) = cut(arg_expr).parse(input)?;
+    let (input, _) = cut(ws(c_char(')'))).parse(input)?;
+    let (input, _) = cut(ws(c_char('{'))).parse(input)?;
+    let (input, rule) = cut(ws(parse_rule_call)).parse(input)?;
+    let (input, _) = cut(ws(c_char('}'))).parse(input)?;
+    Ok((
+        input,
+        ShapeOp::Scatter {
+            volume,
+            count,
+            rule,
+        },
+    ))
 }
 
 /// Cap on the number of entries in a `Repeat(axis, [..])` tile-size list.
 /// Bounds parser allocation; matches `MAX_SPLIT_SLOTS`-style DoS hardening.
 const MAX_REPEAT_TILE_SIZES: usize = 256;
 
-/// Parses `Repeat`'s tile-size argument as either a single positive float
-/// (`Repeat(X, 2.5)` — legacy uniform) or a bracketed list of positive floats
-/// (`Repeat(X, [2, 1.5, 3])` — weighted/cycled pattern).
-fn parse_repeat_tile_sizes(input: &str) -> IResult<&str, Vec<f64>> {
+/// Rejects a literal tile size that is not strictly positive; expression
+/// sizes are validated on their evaluated values at derivation time.
+fn check_tile_lit<'a>(e: &Expr, at: &'a str) -> Result<(), nom::Err<Error<&'a str>>> {
+    if let Some(v) = e.as_lit()
+        && v <= 0.0
+    {
+        return Err(nom::Err::Failure(Error::new(at, ErrorKind::Verify)));
+    }
+    Ok(())
+}
+
+/// Parses `Repeat`'s tile-size argument as either a single expression
+/// (`Repeat(X, 2.5)` — uniform) or a bracketed list
+/// (`Repeat(X, [2, 1.5, 3])` — cycled pattern).
+fn parse_repeat_tile_sizes(input: &str) -> IResult<&str, Vec<Expr>> {
     // Try the bracketed list first.
     if let Ok((rest, _)) = ws::<_, _, Error<&str>>(c_char('[')).parse(input) {
-        let (rest, first) = cut(ws(finite_float)).parse(rest)?;
-        if first <= 0.0 {
-            return Err(nom::Err::Failure(Error::new(rest, ErrorKind::Verify)));
-        }
+        let (rest, first) = cut(arg_expr).parse(rest)?;
+        check_tile_lit(&first, rest)?;
         let mut sizes = vec![first];
         let mut remaining = rest;
         loop {
@@ -378,26 +665,22 @@ fn parse_repeat_tile_sizes(input: &str) -> IResult<&str, Vec<f64>> {
             let Ok((after_comma, _)) = ws::<_, _, Error<&str>>(c_char(',')).parse(remaining) else {
                 break;
             };
-            let (after_num, v) = cut(ws(finite_float)).parse(after_comma)?;
-            if v <= 0.0 {
-                return Err(nom::Err::Failure(Error::new(after_num, ErrorKind::Verify)));
-            }
+            let (after_num, v) = cut(arg_expr).parse(after_comma)?;
+            check_tile_lit(&v, after_num)?;
             sizes.push(v);
             remaining = after_num;
         }
         let (remaining, _) = cut(ws(c_char(']'))).parse(remaining)?;
         return Ok((remaining, sizes));
     }
-    // Fallback: single positive float.
-    let (rest, v) = ws(finite_float).parse(input)?;
-    if v <= 0.0 {
-        return Err(nom::Err::Failure(Error::new(rest, ErrorKind::Verify)));
-    }
+    // Fallback: single expression.
+    let (rest, v) = arg_expr(input)?;
+    check_tile_lit(&v, rest)?;
     Ok((rest, vec![v]))
 }
 
 fn parse_repeat(input: &str) -> IResult<&str, ShapeOp> {
-    let (input, _) = tag("Repeat").parse(input)?;
+    let (input, _) = keyword("Repeat")(input)?;
     // After the "Repeat" keyword is consumed, any argument error is fatal.
     let (input, _) = cut(ws(c_char('('))).parse(input)?;
     let (input, axis) = cut(ws(parse_axis)).parse(input)?;
@@ -405,7 +688,7 @@ fn parse_repeat(input: &str) -> IResult<&str, ShapeOp> {
     let (input, tile_sizes) = cut(parse_repeat_tile_sizes).parse(input)?;
     let (input, _) = cut(ws(c_char(')'))).parse(input)?;
     let (input, _) = cut(ws(c_char('{'))).parse(input)?;
-    let (input, rule) = cut(ws(rule_name)).parse(input)?;
+    let (input, rule) = cut(ws(parse_rule_call)).parse(input)?;
     let (input, _) = cut(ws(c_char('}'))).parse(input)?;
     Ok((
         input,
@@ -417,14 +700,55 @@ fn parse_repeat(input: &str) -> IResult<&str, ShapeOp> {
     ))
 }
 
+fn parse_comp_edge_case(input: &str) -> IResult<&str, crate::ops::CompEdgeCase> {
+    let (input, sel_str) = ws(identifier).parse(input)?;
+    let selector = crate::ops::EdgeSelector::parse(sel_str)
+        .ok_or_else(|| nom::Err::Failure(Error::new(input, ErrorKind::Tag)))?;
+    let (input, _) = ws(c_char(':')).parse(input)?;
+    let (input, rule) = ws(parse_rule_call).parse(input)?;
+    Ok((input, crate::ops::CompEdgeCase { selector, rule }))
+}
+
 fn parse_comp(input: &str) -> IResult<&str, ShapeOp> {
-    let (input, _) = tag("Comp").parse(input)?;
+    let (input, _) = keyword("Comp")(input)?;
     // After the "Comp" keyword is consumed, any argument error is fatal.
     let (input, _) = cut(ws(c_char('('))).parse(input)?;
-    let (input, kind) = cut(ws(tag("Faces"))).parse(input)?;
-    let _ = kind; // only Faces supported in v0.1
+    let (input, kind) = cut(ws(identifier)).parse(input)?;
+    let edges = match kind {
+        "Faces" | "faces" => false,
+        "Edges" | "edges" => true,
+        _ => return Err(nom::Err::Failure(Error::new(input, ErrorKind::Tag))),
+    };
     let (input, _) = cut(ws(c_char(')'))).parse(input)?;
     let (input, _) = cut(ws(c_char('{'))).parse(input)?;
+    if edges {
+        let (mut remaining, first) = cut(ws(parse_comp_edge_case)).parse(input)?;
+        let mut cases = vec![first];
+        loop {
+            if cases.len() >= MAX_COMP_CASES {
+                return Err(nom::Err::Failure(Error::new(
+                    remaining,
+                    ErrorKind::TooLarge,
+                )));
+            }
+            let Ok((after_sep, _)) = ws::<_, _, Error<&str>>(c_char('|')).parse(remaining) else {
+                break;
+            };
+            match ws(parse_comp_edge_case).parse(after_sep) {
+                Ok((after_item, case)) => {
+                    cases.push(case);
+                    remaining = after_item;
+                }
+                Err(nom::Err::Failure(e)) => return Err(nom::Err::Failure(e)),
+                Err(_) => {
+                    remaining = after_sep;
+                    break;
+                }
+            }
+        }
+        let (remaining, _) = ws(c_char('}')).parse(remaining)?;
+        return Ok((remaining, ShapeOp::Comp(CompTarget::Edges(cases))));
+    }
     // Bounded list: cap allocation before it happens (DoS guard).
     let (mut remaining, first) = cut(ws(parse_comp_face_case)).parse(input)?;
     let mut cases = vec![first];
@@ -455,7 +779,11 @@ fn parse_comp(input: &str) -> IResult<&str, ShapeOp> {
 }
 
 fn parse_instance(input: &str) -> IResult<&str, ShapeOp> {
-    let (input, _) = tag("I").parse(input)?;
+    let (input, _) = tag::<_, _, Error<&str>>("I").parse(input)?;
+    // `I` must be the whole keyword: `Inner` is a rule reference.
+    if input.chars().next().is_some_and(is_ident_char) {
+        return Err(nom::Err::Error(Error::new(input, ErrorKind::Tag)));
+    }
     let (input, mesh_id) =
         cut(delimited(ws(c_char('(')), ws(rule_name), ws(c_char(')')))).parse(input)?;
     Ok((input, ShapeOp::I(mesh_id)))
@@ -477,7 +805,7 @@ fn parse_vec2(input: &str) -> IResult<&str, glam::DVec2> {
 }
 
 fn parse_polygon(input: &str) -> IResult<&str, ShapeOp> {
-    let (input, _) = tag("Polygon").parse(input)?;
+    let (input, _) = keyword("Polygon")(input)?;
     let (input, _) = cut(ws(c_char('('))).parse(input)?;
     let (input, first) = cut(ws(parse_vec2)).parse(input)?;
     let mut verts = vec![first];
@@ -506,7 +834,7 @@ fn parse_polygon(input: &str) -> IResult<&str, ShapeOp> {
 /// Parses `Mat("Brick")` / `Mat(Brick)` (id only) or `Mat("Brick", 1800)` /
 /// `Mat(Brick, 1800)` (id + mass density in kg/m³).
 fn parse_mat(input: &str) -> IResult<&str, ShapeOp> {
-    let (input, _) = tag("Mat").parse(input)?;
+    let (input, _) = keyword("Mat")(input)?;
     let (input, _) = cut(ws(c_char('('))).parse(input)?;
     let (input, mat_id) = cut(ws(rule_name)).parse(input)?;
     let (input, density) = opt(preceded(ws(c_char(',')), ws(finite_float))).parse(input)?;
@@ -542,7 +870,7 @@ fn parse_align_target(input: &str) -> IResult<&str, Vec3> {
 
 /// `Align(Y, Up)` or `Align(Z, World.Forward)`
 fn parse_align(input: &str) -> IResult<&str, ShapeOp> {
-    let (input, _) = tag("Align").parse(input)?;
+    let (input, _) = keyword("Align")(input)?;
     let (input, _) = cut(ws(c_char('('))).parse(input)?;
     let (input, local_axis) = cut(ws(parse_axis)).parse(input)?;
     let (input, _) = cut(ws(c_char(','))).parse(input)?;
@@ -556,19 +884,15 @@ fn parse_offset_case(input: &str) -> IResult<&str, OffsetCase> {
     let selector = OffsetSelector::parse(sel_str)
         .ok_or_else(|| nom::Err::Failure(Error::new(input, ErrorKind::Tag)))?;
     let (input, _) = ws(c_char(':')).parse(input)?;
-    let (input, rule) = ws(rule_name).parse(input)?;
+    let (input, rule) = ws(parse_rule_call).parse(input)?;
     Ok((input, OffsetCase { selector, rule }))
 }
 
 /// `Offset(-0.2) { Inside: Glass | Border: Frame }`
 fn parse_offset(input: &str) -> IResult<&str, ShapeOp> {
-    let (input, _) = tag("Offset").parse(input)?;
-    let (input, distance) = cut(delimited(
-        ws(c_char('(')),
-        ws(finite_float),
-        ws(c_char(')')),
-    ))
-    .parse(input)?;
+    let (input, _) = keyword("Offset")(input)?;
+    let (input, distance) =
+        cut(delimited(ws(c_char('(')), arg_expr, ws(c_char(')')))).parse(input)?;
     let (input, _) = cut(ws(c_char('{'))).parse(input)?;
     let (mut remaining, first) = cut(ws(parse_offset_case)).parse(input)?;
     let mut cases = vec![first];
@@ -603,70 +927,67 @@ fn parse_roof_case(input: &str) -> IResult<&str, RoofCase> {
     let selector = RoofFaceSelector::parse(sel_str)
         .ok_or_else(|| nom::Err::Failure(Error::new(input, ErrorKind::Tag)))?;
     let (input, _) = ws(c_char(':')).parse(input)?;
-    let (input, rule) = ws(rule_name).parse(input)?;
+    let (input, rule) = ws(parse_rule_call).parse(input)?;
     Ok((input, RoofCase { selector, rule }))
 }
 
-/// Parses an optional named parameter `key=value` after the positional args.
-/// Returns `Some(value)` if the key matches, `None` otherwise (does not consume input).
-fn parse_named_float<'a>(key: &'static str, input: &'a str) -> IResult<&'a str, Option<f64>> {
-    // Try `key=value` (after a leading comma which is consumed by the caller).
-    let result: IResult<&str, (&str, f64)> =
-        (ws(tag(key)), preceded(ws(c_char('=')), ws(finite_float))).parse(input);
-    match result {
-        Ok((rest, (_, v))) => Ok((rest, Some(v))),
-        Err(_) => Ok((input, None)),
-    }
+/// Accumulator for `Roof`'s named parameters.
+#[derive(Default)]
+struct RoofNamed {
+    overhang: Option<Expr>,
+    offset: Option<Expr>,
+    tier: Option<Expr>,
+    fascia: Option<Expr>,
+    secondary: Option<Expr>,
+    height: Option<Expr>,
+    ridge: Option<Axis>,
 }
 
-/// Parses named parameters for Roof in any order: `overhang=N`, `offset=N`, `tier=N`, `fascia=N`, `secondary=N`.
-/// Each is preceded by a comma that must already be consumed by the caller before each attempt.
-#[allow(clippy::type_complexity)]
-fn parse_roof_named_params(
-    input: &str,
-) -> IResult<
-    &str,
-    (
-        Option<f64>,
-        Option<f64>,
-        Option<f64>,
-        Option<f64>,
-        Option<f64>,
-    ),
-> {
+/// Parses `key=<expr>` named parameters for Roof in any order after the
+/// positional args: `overhang=`, `offset=`, `tier=`, `fascia=`, `secondary=`,
+/// `height=`, plus the axis-valued `ridge=X|Z`. Each is preceded by a comma.
+fn parse_roof_named_params(input: &str) -> IResult<&str, RoofNamed> {
     let mut remaining = input;
-    let mut overhang: Option<f64> = None;
-    let mut offset: Option<f64> = None;
-    let mut tier: Option<f64> = None;
-    let mut fascia: Option<f64> = None;
-    let mut secondary: Option<f64> = None;
+    let mut named = RoofNamed::default();
 
     loop {
         // Attempt to consume a comma.
         let Ok((after_comma, _)) = ws::<_, _, Error<&str>>(c_char(',')).parse(remaining) else {
             break;
         };
-        // Try each named param.
-        let mut matched = false;
-        for (key, slot) in [
-            ("overhang", &mut overhang),
-            ("offset", &mut offset),
-            ("tier", &mut tier),
-            ("fascia", &mut fascia),
-            ("secondary", &mut secondary),
-        ] {
-            if let Ok((rest, Some(v))) = parse_named_float(key, after_comma) {
-                *slot = Some(v);
-                remaining = rest;
-                matched = true;
-                break;
-            }
-        }
-        if !matched {
+        // `key =` lookahead; unknown keys end the loop without consuming.
+        let Ok((after_eq, (key, _))) = (
+            ws::<_, _, Error<&str>>(identifier),
+            ws::<_, _, Error<&str>>(c_char('=')),
+        )
+            .parse(after_comma)
+        else {
             break;
+        };
+        if key == "ridge" {
+            let (rest, axis) = cut(ws(parse_axis)).parse(after_eq)?;
+            if axis == Axis::Y {
+                // A ridge must run horizontally across the footprint.
+                return Err(nom::Err::Failure(Error::new(after_eq, ErrorKind::Verify)));
+            }
+            named.ridge = Some(axis);
+            remaining = rest;
+            continue;
         }
+        let slot = match key {
+            "overhang" => &mut named.overhang,
+            "offset" => &mut named.offset,
+            "tier" => &mut named.tier,
+            "fascia" => &mut named.fascia,
+            "secondary" => &mut named.secondary,
+            "height" => &mut named.height,
+            _ => break,
+        };
+        let (rest, e) = cut(arg_expr).parse(after_eq)?;
+        *slot = Some(e);
+        remaining = rest;
     }
-    Ok((remaining, (overhang, offset, tier, fascia, secondary)))
+    Ok((remaining, named))
 }
 
 /// Whether a `RoofType` uses the third positional argument as `secondary_pitch`
@@ -682,65 +1003,96 @@ fn roof_type_uses_secondary_pitch(rt: RoofType) -> bool {
 /// `Roof(DutchGable, 45, tier=0.7) { Slope: Tiles | GableEnd: Bricks }`
 /// `Roof(Mansard, 60, 20, tier=0.4) { LowerSlope: Plaster | UpperSlope: Tiles }`
 fn parse_roof(input: &str) -> IResult<&str, ShapeOp> {
-    let (input, _) = tag("Roof").parse(input)?;
+    let (input, _) = keyword("Roof")(input)?;
     let (input, _) = cut(ws(c_char('('))).parse(input)?;
     let (input, type_str) = cut(ws(identifier)).parse(input)?;
     let roof_type = RoofType::parse(type_str)
         .ok_or_else(|| nom::Err::Failure(Error::new(input, ErrorKind::Tag)))?;
-    let (input, _) = cut(ws(c_char(','))).parse(input)?;
-    let (input, pitch) = cut(ws(finite_float)).parse(input)?;
-    if pitch <= 0.0 || pitch >= 90.0 {
-        return Err(nom::Err::Failure(Error::new(input, ErrorKind::Verify)));
+
+    // Positional pitch — omitted when the caller goes straight to named args
+    // (`Roof(Gable, height=4)`). Lookahead: `ident =` means named-params begin.
+    let named_ahead = |s: &str| {
+        (
+            ws::<_, _, Error<&str>>(identifier),
+            ws::<_, _, Error<&str>>(c_char('=')),
+        )
+            .parse(s)
+            .is_ok()
+    };
+
+    let mut pitch: Option<Expr> = None;
+    let mut second_positional: Option<Expr> = None;
+    let mut remaining = input;
+
+    if let Ok((after_comma, _)) = ws::<_, _, Error<&str>>(c_char(',')).parse(remaining)
+        && !named_ahead(after_comma)
+    {
+        let (rest, p) = cut(arg_expr).parse(after_comma)?;
+        if let Some(v) = p.as_lit()
+            && (v <= 0.0 || v >= 90.0)
+        {
+            return Err(nom::Err::Failure(Error::new(rest, ErrorKind::Verify)));
+        }
+        pitch = Some(p);
+        remaining = rest;
+        // Optional second positional: secondary pitch for Gambrel/Mansard,
+        // overhang for every other type.
+        if let Ok((after_c2, _)) = ws::<_, _, Error<&str>>(c_char(',')).parse(remaining)
+            && !named_ahead(after_c2)
+        {
+            let (rest2, v) = cut(arg_expr).parse(after_c2)?;
+            second_positional = Some(v);
+            remaining = rest2;
+        }
     }
 
-    // Optional second positional arg: secondary_pitch for Gambrel/Mansard, overhang for others.
     let uses_secondary = roof_type_uses_secondary_pitch(roof_type);
-    let mut secondary_pitch: Option<f64> = None;
-    let mut overhang = 0.0_f64;
-
-    let (input, second_positional) =
-        opt(preceded(ws(c_char(',')), ws(finite_float))).parse(input)?;
-
-    // Peek ahead: if the next token after the comma is `key=`, it is a named param not positional.
-    // We handle this by checking if what we parsed looks like a named-param key.
-    // Since `finite_float` already consumed a number (not `key=`), we can trust second_positional
-    // is a number when Some.
+    let mut secondary_pitch: Option<Expr> = None;
+    let mut overhang: Option<Expr> = None;
     if let Some(v) = second_positional {
         if uses_secondary {
             secondary_pitch = Some(v);
         } else {
-            if v < 0.0 {
-                return Err(nom::Err::Failure(Error::new(input, ErrorKind::Verify)));
+            if let Some(lit) = v.as_lit()
+                && lit < 0.0
+            {
+                return Err(nom::Err::Failure(Error::new(remaining, ErrorKind::Verify)));
             }
-            overhang = v;
+            overhang = Some(v);
         }
     }
 
-    // Parse remaining named params.
-    let (input, (ov_named, offset_named, tier_named, fascia_named, sec_named)) =
-        parse_roof_named_params(input)?;
-
-    // Named params override positional.
-    if let Some(v) = ov_named {
-        if v < 0.0 {
+    // Parse named params (any order); named overrides positional.
+    let (input, named) = parse_roof_named_params(remaining)?;
+    if let Some(v) = named.overhang {
+        if let Some(lit) = v.as_lit()
+            && lit < 0.0
+        {
             return Err(nom::Err::Failure(Error::new(input, ErrorKind::Verify)));
         }
-        overhang = v;
+        overhang = Some(v);
     }
-    if let Some(v) = sec_named {
+    if let Some(v) = named.secondary {
         secondary_pitch = Some(v);
     }
 
     let (input, _) = cut(ws(c_char(')'))).parse(input)?;
 
-    let config = RoofConfig {
+    // Steepness must come from somewhere: a positional pitch or `height=`.
+    let Some(pitch) = pitch.or_else(|| named.height.is_some().then(|| Expr::lit(45.0))) else {
+        return Err(nom::Err::Failure(Error::new(input, ErrorKind::Verify)));
+    };
+
+    let spec = RoofSpec {
         roof_type,
         pitch,
+        height: named.height,
         secondary_pitch,
-        overhang,
-        ridge_offset: offset_named.unwrap_or(0.5),
-        fascia_depth: fascia_named.unwrap_or(0.0),
-        tier_height: tier_named,
+        overhang: overhang.unwrap_or_else(|| Expr::lit(0.0)),
+        ridge_offset: named.offset.unwrap_or_else(|| Expr::lit(0.5)),
+        fascia_depth: named.fascia.unwrap_or_else(|| Expr::lit(0.0)),
+        tier_height: named.tier,
+        ridge_axis: named.ridge,
     };
 
     let (input, _) = cut(ws(c_char('{'))).parse(input)?;
@@ -769,7 +1121,7 @@ fn parse_roof(input: &str) -> IResult<&str, ShapeOp> {
         }
     }
     let (remaining, _) = ws(c_char('}')).parse(remaining)?;
-    Ok((remaining, ShapeOp::Roof { config, cases }))
+    Ok((remaining, ShapeOp::Roof { spec, cases }))
 }
 
 /// Parses a single `Attach` case: `Surface: Rule` or `All: Rule`.
@@ -778,7 +1130,7 @@ fn parse_attach_case(input: &str) -> IResult<&str, AttachCase> {
     let selector = AttachSelector::parse(sel_str)
         .ok_or_else(|| nom::Err::Failure(Error::new(input, ErrorKind::Tag)))?;
     let (input, _) = ws(c_char(':')).parse(input)?;
-    let (input, rule) = ws(rule_name).parse(input)?;
+    let (input, rule) = ws(parse_rule_call).parse(input)?;
     Ok((input, AttachCase { selector, rule }))
 }
 
@@ -799,7 +1151,7 @@ fn parse_world_axis(input: &str) -> IResult<&str, Vec3> {
 
 /// `Attach(Up) { Surface: DormerMass }`
 fn parse_attach(input: &str) -> IResult<&str, ShapeOp> {
-    let (input, _) = tag("Attach").parse(input)?;
+    let (input, _) = keyword("Attach")(input)?;
     let (input, _) = cut(ws(c_char('('))).parse(input)?;
     let (input, world_axis) = cut(ws(parse_world_axis)).parse(input)?;
     let (input, _) = cut(ws(c_char(')'))).parse(input)?;
@@ -832,38 +1184,171 @@ fn parse_attach(input: &str) -> IResult<&str, ShapeOp> {
     Ok((remaining, ShapeOp::Attach { world_axis, cases }))
 }
 
+/// `Size(x, y, z)` — absolute scope size (CGA `s()` parity).
+fn parse_size(input: &str) -> IResult<&str, ShapeOp> {
+    let (input, _) = keyword("Size")(input)?;
+    let (input, v) = cut(ws(parse_expr3)).parse(input)?;
+    for c in &v {
+        if let Some(lit) = c.as_lit()
+            && lit < 0.0
+        {
+            return Err(nom::Err::Failure(Error::new(input, ErrorKind::Verify)));
+        }
+    }
+    Ok((input, ShapeOp::Size(v)))
+}
+
+/// `Center(X)` / `Center(XZ)` / `Center(XYZ)` — recentre masked axes within
+/// the rule-entry bounds.
+fn parse_center(input: &str) -> IResult<&str, ShapeOp> {
+    let (input, _) = keyword("Center")(input)?;
+    let (input, _) = cut(ws(c_char('('))).parse(input)?;
+    let (input, mask) = cut(ws(identifier)).parse(input)?;
+    let (mut x, mut y, mut z) = (false, false, false);
+    for ch in mask.chars() {
+        match ch {
+            'X' | 'x' => x = true,
+            'Y' | 'y' => y = true,
+            'Z' | 'z' => z = true,
+            _ => return Err(nom::Err::Failure(Error::new(input, ErrorKind::Verify))),
+        }
+    }
+    if !(x || y || z) {
+        return Err(nom::Err::Failure(Error::new(input, ErrorKind::Verify)));
+    }
+    let (input, _) = cut(ws(c_char(')'))).parse(input)?;
+    Ok((input, ShapeOp::Center { x, y, z }))
+}
+
+/// `Mirror(X)` — mirrors the pending face profile across its vertical
+/// centre line. Only the X form exists (profiles are 2-D).
+fn parse_mirror(input: &str) -> IResult<&str, ShapeOp> {
+    let (input, _) = keyword("Mirror")(input)?;
+    let (input, _) = cut(ws(c_char('('))).parse(input)?;
+    let (input, axis) = cut(ws(parse_axis)).parse(input)?;
+    if axis != Axis::X {
+        return Err(nom::Err::Failure(Error::new(input, ErrorKind::Verify)));
+    }
+    let (input, _) = cut(ws(c_char(')'))).parse(input)?;
+    Ok((input, ShapeOp::Mirror))
+}
+
+fn parse_carve_case(input: &str) -> IResult<&str, CarveCase> {
+    let (input, sel_str) = ws(identifier).parse(input)?;
+    let selector = CarveSelector::parse(sel_str)
+        .ok_or_else(|| nom::Err::Failure(Error::new(input, ErrorKind::Tag)))?;
+    let (input, _) = ws(c_char(':')).parse(input)?;
+    let (input, rule) = ws(parse_rule_call).parse(input)?;
+    Ok((input, CarveCase { selector, rule }))
+}
+
+fn parse_carve_cases(input: &str) -> IResult<&str, Vec<CarveCase>> {
+    let (input, _) = cut(ws(c_char('{'))).parse(input)?;
+    let (mut remaining, first) = cut(ws(parse_carve_case)).parse(input)?;
+    let mut cases = vec![first];
+    loop {
+        if cases.len() >= MAX_COMP_CASES {
+            return Err(nom::Err::Failure(Error::new(
+                remaining,
+                ErrorKind::TooLarge,
+            )));
+        }
+        let Ok((after_sep, _)) = ws::<_, _, Error<&str>>(c_char('|')).parse(remaining) else {
+            break;
+        };
+        let (after_item, case) = cut(ws(parse_carve_case)).parse(after_sep)?;
+        cases.push(case);
+        remaining = after_item;
+    }
+    let (remaining, _) = cut(ws(c_char('}'))).parse(remaining)?;
+    Ok((remaining, cases))
+}
+
+/// `ShapeL(front, side) { Shape: Wing | Remainder: Court }`
+fn parse_shape_l(input: &str) -> IResult<&str, ShapeOp> {
+    let (input, _) = keyword("ShapeL")(input)?;
+    let (input, _) = cut(ws(c_char('('))).parse(input)?;
+    let (input, front) = cut(arg_expr).parse(input)?;
+    let (input, _) = cut(ws(c_char(','))).parse(input)?;
+    let (input, side) = cut(arg_expr).parse(input)?;
+    let (input, _) = cut(ws(c_char(')'))).parse(input)?;
+    let (input, cases) = parse_carve_cases(input)?;
+    Ok((input, ShapeOp::ShapeL { front, side, cases }))
+}
+
+/// `ShapeU(front, left, right) { Shape: Range | Remainder: Court }`
+fn parse_shape_u(input: &str) -> IResult<&str, ShapeOp> {
+    let (input, _) = keyword("ShapeU")(input)?;
+    let (input, _) = cut(ws(c_char('('))).parse(input)?;
+    let (input, front) = cut(arg_expr).parse(input)?;
+    let (input, _) = cut(ws(c_char(','))).parse(input)?;
+    let (input, left) = cut(arg_expr).parse(input)?;
+    let (input, _) = cut(ws(c_char(','))).parse(input)?;
+    let (input, right) = cut(arg_expr).parse(input)?;
+    let (input, _) = cut(ws(c_char(')'))).parse(input)?;
+    let (input, cases) = parse_carve_cases(input)?;
+    Ok((
+        input,
+        ShapeOp::ShapeU {
+            front,
+            left,
+            right,
+            cases,
+        },
+    ))
+}
+
 fn parse_rule_ref(input: &str) -> IResult<&str, ShapeOp> {
-    map(ws(rule_name), ShapeOp::Rule).parse(input)
+    map(ws(parse_rule_call), ShapeOp::Rule).parse(input)
 }
 
 // ── Top-level op parser ───────────────────────────────────────────────────────
 
 fn parse_op(input: &str) -> IResult<&str, ShapeOp> {
-    // Order matters: longer/specific tags must come before the generic rule_name fallback.
+    // Order matters: longer/specific tags must come before the generic
+    // rule_name fallback. Nested `alt`s sidestep nom's tuple-arity cap.
     alt((
-        parse_extrude,
-        parse_taper,
-        parse_rotate,
-        parse_translate,
-        parse_scale,
-        parse_split,
-        parse_repeat,
-        parse_comp,
-        // `IfClear` / `IfOccluded` MUST come before `parse_instance` —
-        // `parse_instance` matches `I(` with `cut` (fatal-on-failure), which
-        // greedily consumes the `I` prefix of `IfClear` / `IfOccluded` and
-        // then errors instead of falling through to the alternates.
-        parse_if_clear,
-        parse_if_occluded,
-        parse_instance,
-        parse_mat,
-        parse_align,
-        parse_offset,
-        parse_roof,
-        parse_attach,
-        parse_polygon,
-        parse_reg_snap,
-        parse_rule_ref,
+        alt((
+            parse_extrude,
+            parse_taper,
+            parse_rotate,
+            parse_translate,
+            parse_scale,
+            // `SplitArea` before `Split`: `Split` is a prefix of `SplitArea`
+            // and consumes the keyword with a fatal cut on its arguments.
+            parse_split_area,
+            parse_split,
+            parse_fit,
+            parse_shape_l,
+            parse_shape_u,
+            parse_size,
+            parse_center,
+            parse_mirror,
+            parse_repeat,
+            parse_comp,
+        )),
+        alt((
+            // The `If*` family MUST come before `parse_instance` —
+            // `parse_instance` matches `I(` with `cut` (fatal-on-failure),
+            // which greedily consumes the `I` prefix of `IfClear` etc. and
+            // then errors instead of falling through.
+            parse_if_clear,
+            parse_if_occluded,
+            parse_if_inside,
+            parse_if_touches,
+            parse_label,
+            parse_scatter,
+            parse_pick,
+            parse_instance,
+            parse_mat,
+            parse_align,
+            parse_offset,
+            parse_roof,
+            parse_attach,
+            parse_polygon,
+            parse_reg_snap,
+            parse_rule_ref,
+        )),
     ))
     .parse(input)
 }
@@ -879,11 +1364,17 @@ fn is_terminating_op(op: &ShapeOp) -> bool {
         ShapeOp::I(_)
             | ShapeOp::Rule(_)
             | ShapeOp::Split { .. }
+            | ShapeOp::SplitArea { .. }
+            | ShapeOp::Fit { .. }
+            | ShapeOp::ShapeL { .. }
+            | ShapeOp::ShapeU { .. }
             | ShapeOp::Comp(_)
             | ShapeOp::Repeat { .. }
             | ShapeOp::Offset { .. }
             | ShapeOp::Roof { .. }
             | ShapeOp::Attach { .. }
+            | ShapeOp::Scatter { .. }
+            | ShapeOp::Pick { .. }
     )
 }
 
@@ -1040,18 +1531,21 @@ fn try_parse_weight(input: &str) -> Option<(f64, &str)> {
 
 /// A named production rule in a shape grammar.
 ///
-/// Each variant carries a relative weight and a sequence of ops.
-/// For deterministic rules there is exactly one variant with weight `1.0`.
+/// A rule may declare parameters, and its variants are either weighted
+/// (stochastic) or guarded (`when(cond): … | else: …`):
 ///
 /// ```text
 /// Lot --> Extrude(10) Split(Y) { ~1: Floor | 2: Roof }
 /// Facade --> 70% BrickWall | 30% GlassCurtain
+/// Bay --> when(scope.x < 1.2): Wall | else: Window
+/// Spire(n) --> when(n == 0): I("finial") | else: Extrude(scope.y * 0.7) Spire(n - 1)
 /// ```
 #[derive(Debug, Clone)]
 pub struct GrammarRule {
     pub name: String,
-    /// `(weight, ops)` pairs. Weights are relative (not necessarily normalised to 1.0).
-    pub variants: Vec<(f64, Vec<ShapeOp>)>,
+    /// Declared parameter names (`Spire(n)`); empty for plain rules.
+    pub params: Vec<String>,
+    pub variants: Vec<RuleVariant>,
 }
 
 impl GrammarRule {
@@ -1060,50 +1554,351 @@ impl GrammarRule {
     pub fn ops(&self) -> &[ShapeOp] {
         self.variants
             .first()
-            .map(|(_, ops)| ops.as_slice())
+            .map(|v| v.ops.as_slice())
             .unwrap_or(&[])
     }
 }
 
-/// Parses a complete named grammar rule: `Name --> op op ...`
-/// or stochastic: `Name --> 70% ops | 30% ops`
+/// Tries to parse a `when ( expr ) :` guard prefix.
+fn try_parse_when(part: &str) -> Option<Result<(Expr, &str), ShapeError>> {
+    let trimmed = part.trim_start();
+    let rest = trimmed.strip_prefix("when")?;
+    // Must be a keyword use, not an identifier prefix (`whenever`).
+    if rest.chars().next().is_some_and(is_ident_char) {
+        return None;
+    }
+    let parse = || -> Result<(Expr, &str), ShapeError> {
+        let (rest2, _) = ws::<_, _, Error<&str>>(c_char('('))
+            .parse(rest)
+            .map_err(|e| ShapeError::ParseError(e.to_string()))?;
+        let (rest3, cond) = arg_expr(rest2).map_err(|e| ShapeError::ParseError(e.to_string()))?;
+        let (rest4, _) = ws::<_, _, Error<&str>>(c_char(')'))
+            .parse(rest3)
+            .map_err(|e| ShapeError::ParseError(e.to_string()))?;
+        let (rest5, _) = ws::<_, _, Error<&str>>(c_char(':'))
+            .parse(rest4)
+            .map_err(|e| ShapeError::ParseError(e.to_string()))?;
+        Ok((cond, rest5))
+    };
+    Some(parse())
+}
+
+/// Tries to parse an `else :` prefix.
+fn try_parse_else(part: &str) -> Option<&str> {
+    let trimmed = part.trim_start();
+    let rest = trimmed.strip_prefix("else")?;
+    if rest.chars().next().is_some_and(is_ident_char) {
+        return None;
+    }
+    let (rest2, _) = ws::<_, _, Error<&str>>(c_char(':')).parse(rest).ok()?;
+    Some(rest2)
+}
+
+/// Parses the optional `(p1, p2, …)` parameter declaration on a rule head.
+fn parse_param_decl(input: &str) -> Result<(Vec<String>, &str), ShapeError> {
+    let Ok((rest, _)) = ws::<_, _, Error<&str>>(c_char('(')).parse(input) else {
+        return Ok((Vec::new(), input));
+    };
+    let mut params = Vec::new();
+    let mut remaining = rest;
+    if let Ok((after, _)) = ws::<_, _, Error<&str>>(c_char(')')).parse(remaining) {
+        return Ok((params, after));
+    }
+    loop {
+        let (after, p) = ws(identifier)
+            .parse(remaining)
+            .map_err(|e| ShapeError::ParseError(e.to_string()))?;
+        if params.contains(&p.to_string()) {
+            return Err(ShapeError::ParseError(format!(
+                "duplicate rule parameter name: {p}"
+            )));
+        }
+        params.push(p.to_string());
+        if params.len() > MAX_RULE_ARGS {
+            return Err(ShapeError::CapacityOverflow);
+        }
+        if let Ok((after2, _)) = ws::<_, _, Error<&str>>(c_char(',')).parse(after) {
+            remaining = after2;
+            continue;
+        }
+        let (after2, _) = ws::<_, _, Error<&str>>(c_char(')'))
+            .parse(after)
+            .map_err(|e| ShapeError::ParseError(e.to_string()))?;
+        return Ok((params, after2));
+    }
+}
+
+/// One top-level grammar statement.
+#[derive(Debug, Clone)]
+pub enum Statement {
+    Rule(GrammarRule),
+    /// `attr Name = expr` — host-overridable knob (constant expression).
+    Attr {
+        name: String,
+        value: f64,
+    },
+    /// `const Name = expr` — fixed named value (constant expression).
+    Const {
+        name: String,
+        value: f64,
+    },
+    /// `style Name [extends Base] { A = 1, B = 2 }` — named attr override set.
+    Style {
+        name: String,
+        extends: Option<String>,
+        overrides: Vec<(String, f64)>,
+    },
+}
+
+/// Evaluates a declaration expression, which must be constant: no scope /
+/// split / depth variables, no named references, no `rand`.
+fn const_eval(e: &Expr, at: &str) -> Result<f64, ShapeError> {
+    fn check(e: &Expr) -> bool {
+        match e {
+            Expr::Lit(_) => true,
+            Expr::Var(_) => false,
+            Expr::Unary(_, a) => check(a),
+            Expr::Binary(_, a, b) => check(a) && check(b),
+            Expr::Call(f, args) => *f != crate::expr::Func::Rand && args.iter().all(check),
+        }
+    }
+    if !check(e) {
+        return Err(ShapeError::ParseError(format!(
+            "declaration value must be a constant expression (no variables, no rand): {at:?}"
+        )));
+    }
+    let mut rng = rand_pcg::Pcg64::new(0, 0);
+    let globals = std::collections::HashMap::new();
+    let mut ctx = crate::expr::EvalCtx {
+        scope_size: crate::scope::Vec3::ZERO,
+        split_i: 0.0,
+        split_n: 1.0,
+        depth: 0.0,
+        params: &[],
+        globals: &globals,
+        rng: &mut rng,
+    };
+    e.eval(&mut ctx)
+}
+
+/// Parses `Name = expr` (comma list) inside a style block.
+fn parse_style_overrides(input: &str) -> Result<Vec<(String, f64)>, ShapeError> {
+    let mut out = Vec::new();
+    let mut remaining = input;
+    loop {
+        let (rest, name) = ws::<_, _, Error<&str>>(identifier)
+            .parse(remaining)
+            .map_err(|e| ShapeError::ParseError(e.to_string()))?;
+        let (rest, _) = ws::<_, _, Error<&str>>(c_char('='))
+            .parse(rest)
+            .map_err(|e| ShapeError::ParseError(e.to_string()))?;
+        let (rest, value_expr) =
+            arg_expr(rest).map_err(|e| ShapeError::ParseError(e.to_string()))?;
+        out.push((name.to_string(), const_eval(&value_expr, name)?));
+        if out.len() > MAX_SPLIT_SLOTS {
+            return Err(ShapeError::CapacityOverflow);
+        }
+        if let Ok((rest2, _)) = ws::<_, _, Error<&str>>(c_char(',')).parse(rest) {
+            remaining = rest2;
+            continue;
+        }
+        let (rest2, _) = ws::<_, _, Error<&str>>(c_char('}'))
+            .parse(rest)
+            .map_err(|e| ShapeError::ParseError(e.to_string()))?;
+        let (rest3, _) = space_or_comment::<Error<&str>>(rest2)
+            .map_err(|e| ShapeError::ParseError(e.to_string()))?;
+        if !rest3.is_empty() {
+            return Err(ShapeError::ParseError(format!(
+                "trailing input after style block: {rest3:?}"
+            )));
+        }
+        return Ok(out);
+    }
+}
+
+/// Parses one top-level statement: a rule, or an `attr` / `const` / `style`
+/// declaration.
+///
+/// ```text
+/// attr Floors = 4
+/// const FloorH = 3.2
+/// style Poor { Floors = 2, Wear = 0.8 }
+/// style Rich extends Poor { Floors = 6 }
+/// Lot --> Extrude(Floors * FloorH) I("Mass")
+/// ```
+pub fn parse_statement(input: &str) -> Result<Statement, ShapeError> {
+    let (rest, _) = space_or_comment::<Error<&str>>(input)
+        .map_err(|e| ShapeError::ParseError(e.to_string()))?;
+    // Keyword lookahead: `attr` / `const` / `style` followed by non-ident.
+    for (kw, is_attr) in [("attr", true), ("const", false)] {
+        if let Some(after) = rest.strip_prefix(kw)
+            && !after.chars().next().is_some_and(is_ident_char)
+        {
+            let (after2, name) = ws::<_, _, Error<&str>>(identifier)
+                .parse(after)
+                .map_err(|e| ShapeError::ParseError(e.to_string()))?;
+            let (after3, _) = ws::<_, _, Error<&str>>(c_char('='))
+                .parse(after2)
+                .map_err(|e| ShapeError::ParseError(e.to_string()))?;
+            let (after4, value_expr) =
+                arg_expr(after3).map_err(|e| ShapeError::ParseError(e.to_string()))?;
+            let (after5, _) = space_or_comment::<Error<&str>>(after4)
+                .map_err(|e| ShapeError::ParseError(e.to_string()))?;
+            if !after5.is_empty() {
+                return Err(ShapeError::ParseError(format!(
+                    "trailing input after declaration: {after5:?}"
+                )));
+            }
+            let value = const_eval(&value_expr, name)?;
+            return Ok(if is_attr {
+                Statement::Attr {
+                    name: name.to_string(),
+                    value,
+                }
+            } else {
+                Statement::Const {
+                    name: name.to_string(),
+                    value,
+                }
+            });
+        }
+    }
+    if let Some(after) = rest.strip_prefix("style")
+        && !after.chars().next().is_some_and(is_ident_char)
+    {
+        let (after2, name) = ws::<_, _, Error<&str>>(identifier)
+            .parse(after)
+            .map_err(|e| ShapeError::ParseError(e.to_string()))?;
+        let (after3, extends) =
+            if let Ok((a, _)) = ws::<_, _, Error<&str>>(tag("extends")).parse(after2) {
+                let (a2, base) = ws::<_, _, Error<&str>>(identifier)
+                    .parse(a)
+                    .map_err(|e| ShapeError::ParseError(e.to_string()))?;
+                (a2, Some(base.to_string()))
+            } else {
+                (after2, None)
+            };
+        let (after4, _) = ws::<_, _, Error<&str>>(c_char('{'))
+            .parse(after3)
+            .map_err(|e| ShapeError::ParseError(e.to_string()))?;
+        let overrides = parse_style_overrides(after4)?;
+        return Ok(Statement::Style {
+            name: name.to_string(),
+            extends,
+            overrides,
+        });
+    }
+    Ok(Statement::Rule(parse_rule(input)?))
+}
+
+/// Parses a complete named grammar rule.
+///
+/// Forms:
+/// - deterministic: `Name --> op op ...`
+/// - stochastic: `Name --> 70% ops | 30% ops` (optionally `| else: ops` for
+///   the remaining probability mass, treating weights as percentages)
+/// - guarded: `Name --> when(cond): ops | when(cond): ops | else: ops`
+/// - parameterized head: `Name(a, b) --> ...`
+///
+/// Weighted and guarded variants cannot be mixed in one rule.
 pub fn parse_rule(input: &str) -> Result<GrammarRule, ShapeError> {
     let (remaining, _) = space_or_comment::<Error<&str>>(input)
         .map_err(|e| ShapeError::ParseError(e.to_string()))?;
     let (remaining, name) = ws(identifier)
         .parse(remaining)
         .map_err(|e| ShapeError::ParseError(e.to_string()))?;
+    let (params, remaining) = parse_param_decl(remaining)?;
     let (remaining, _) = ws(tag::<_, _, Error<&str>>("-->"))
         .parse(remaining)
         .map_err(|e| ShapeError::ParseError(e.to_string()))?;
 
-    // Split the body on top-level `|` to detect stochastic alternatives.
+    // Split the body on top-level `|` to detect alternatives.
     let parts = split_top_level_pipe(remaining)?;
 
-    let variants = if parts.len() > 1 {
-        // Multiple alternatives: each must start with `weight%`
-        parts
-            .iter()
-            .map(|part| match try_parse_weight(part) {
-                Some((weight, rest)) => Ok((weight, parse_ops(rest)?)),
-                None => Err(ShapeError::ParseError(format!(
-                    "stochastic rule alternative missing 'weight%' prefix: {:?}",
-                    part
-                ))),
-            })
-            .collect::<Result<Vec<_>, _>>()?
-    } else {
-        // Single variant: may optionally carry a `weight%` prefix (e.g. `100% Extrude(10)`).
-        // If present, strip it; otherwise treat as deterministic weight 1.0.
-        let part = parts[0];
-        match try_parse_weight(part) {
-            Some((weight, rest)) => vec![(weight, parse_ops(rest)?)],
-            None => vec![(1.0, parse_ops(remaining)?)],
+    let mut variants: Vec<RuleVariant> = Vec::with_capacity(parts.len());
+    let multi = parts.len() > 1;
+    for (i, part) in parts.iter().enumerate() {
+        let is_last = i + 1 == parts.len();
+        if let Some(res) = try_parse_when(part) {
+            let (cond, rest) = res?;
+            variants.push(RuleVariant {
+                selector: VariantSelector::When(cond),
+                ops: parse_ops(rest)?,
+            });
+            continue;
         }
-    };
+        if let Some(rest) = try_parse_else(part) {
+            if !is_last {
+                return Err(ShapeError::ParseError(
+                    "`else:` must be the last variant".to_string(),
+                ));
+            }
+            variants.push(RuleVariant {
+                selector: VariantSelector::Else,
+                ops: parse_ops(rest)?,
+            });
+            continue;
+        }
+        match try_parse_weight(part) {
+            Some((weight, rest)) => variants.push(RuleVariant {
+                selector: VariantSelector::Weight(weight),
+                ops: parse_ops(rest)?,
+            }),
+            None if multi => {
+                return Err(ShapeError::ParseError(format!(
+                    "rule alternative needs a 'weight%', 'when(..):', or 'else:' prefix: {part:?}"
+                )));
+            }
+            None => variants.push(RuleVariant {
+                selector: VariantSelector::Weight(1.0),
+                ops: parse_ops(part)?,
+            }),
+        }
+    }
+
+    // Resolve selector shape: weighted rules may end with `else:` sugar (the
+    // remaining probability mass, weights read as percentages); guarded rules
+    // must not contain weights.
+    let n_weight = variants
+        .iter()
+        .filter(|v| matches!(v.selector, VariantSelector::Weight(_)))
+        .count();
+    let n_when = variants
+        .iter()
+        .filter(|v| matches!(v.selector, VariantSelector::When(_)))
+        .count();
+    let has_else = variants
+        .iter()
+        .any(|v| matches!(v.selector, VariantSelector::Else));
+
+    if n_weight > 0 && n_when > 0 {
+        return Err(ShapeError::ParseError(
+            "rule mixes weighted and guarded variants".to_string(),
+        ));
+    }
+    if n_weight > 0 && has_else {
+        let used: f64 = variants
+            .iter()
+            .filter_map(|v| match v.selector {
+                VariantSelector::Weight(w) => Some(w),
+                _ => None,
+            })
+            .sum();
+        let remainder = 1.0 - used;
+        if remainder <= 1e-9 {
+            return Err(ShapeError::ParseError(format!(
+                "`else:` has no probability mass left (weights already sum to {:.0}%)",
+                used * 100.0
+            )));
+        }
+        if let Some(last) = variants.last_mut() {
+            last.selector = VariantSelector::Weight(remainder);
+        }
+    }
 
     Ok(GrammarRule {
         name: name.to_string(),
+        params,
         variants,
     })
 }
@@ -1117,38 +1912,40 @@ mod tests {
     fn test_parse_extrude() {
         let ops = parse_ops("Extrude(10)").unwrap();
         assert_eq!(ops.len(), 1);
-        assert_eq!(ops[0], ShapeOp::Extrude(10.0));
+        assert_eq!(ops[0], ShapeOp::Extrude(Expr::lit(10.0)));
     }
 
     #[test]
     fn test_parse_taper() {
         let ops = parse_ops("Taper(0.5)").unwrap();
-        assert_eq!(ops[0], ShapeOp::Taper(0.5));
+        assert_eq!(ops[0], ShapeOp::Taper(Expr::lit(0.5)));
     }
 
     #[test]
     fn test_parse_split_y() {
         let ops = parse_ops("Split(Y) { ~1.0: Floor | ~1.0: Floor | 2.0: Roof }").unwrap();
         assert_eq!(ops.len(), 1);
-        let ShapeOp::Split { axis, slots, .. } = &ops[0] else {
+        let ShapeOp::Split { axis, entries, .. } = &ops[0] else {
             panic!("expected Split");
         };
+        let slots: Vec<_> = entries.iter().filter_map(|e| e.as_slot()).collect();
         assert_eq!(*axis, Axis::Y);
         assert_eq!(slots.len(), 3);
-        assert_eq!(slots[0].size, SplitSize::Floating(1.0));
+        assert_eq!(slots[0].size, SplitSize::float(1.0));
         assert_eq!(slots[0].rule, "Floor");
-        assert_eq!(slots[2].size, SplitSize::Absolute(2.0));
+        assert_eq!(slots[2].size, SplitSize::abs(2.0));
         assert_eq!(slots[2].rule, "Roof");
     }
 
     #[test]
     fn test_parse_split_relative() {
         let ops = parse_ops("Split(X) { '0.3: Left | '0.7: Right }").unwrap();
-        let ShapeOp::Split { slots, .. } = &ops[0] else {
+        let ShapeOp::Split { entries, .. } = &ops[0] else {
             panic!("expected Split");
         };
-        assert_eq!(slots[0].size, SplitSize::Relative(0.3));
-        assert_eq!(slots[1].size, SplitSize::Relative(0.7));
+        let slots: Vec<_> = entries.iter().filter_map(|e| e.as_slot()).collect();
+        assert_eq!(slots[0].size, SplitSize::rel(0.3));
+        assert_eq!(slots[1].size, SplitSize::rel(0.7));
     }
 
     #[test]
@@ -1200,7 +1997,7 @@ mod tests {
     #[test]
     fn test_parse_rule_ref() {
         let ops = parse_ops("Floor").unwrap();
-        assert_eq!(ops[0], ShapeOp::Rule("Floor".to_string()));
+        assert_eq!(ops[0], ShapeOp::Rule("Floor".into()));
     }
 
     #[test]
@@ -1215,8 +2012,8 @@ mod tests {
         let rule = parse_rule("Lot --> Extrude(10) Split(Y) { ~1: Floor | 2: Roof }").unwrap();
         assert_eq!(rule.name, "Lot");
         assert_eq!(rule.variants.len(), 1);
-        assert!((rule.variants[0].0 - 1.0).abs() < 1e-9);
-        assert_eq!(rule.variants[0].1.len(), 2);
+        assert!((rule.variants[0].weight().unwrap() - 1.0).abs() < 1e-9);
+        assert_eq!(rule.variants[0].ops.len(), 2);
     }
 
     #[test]
@@ -1224,15 +2021,15 @@ mod tests {
         let rule = parse_rule("Facade --> 70% BrickWall | 30% GlassCurtain").unwrap();
         assert_eq!(rule.name, "Facade");
         assert_eq!(rule.variants.len(), 2);
-        assert!((rule.variants[0].0 - 0.70).abs() < 1e-9);
+        assert!((rule.variants[0].weight().unwrap() - 0.70).abs() < 1e-9);
         assert_eq!(
-            rule.variants[0].1,
-            vec![ShapeOp::Rule("BrickWall".to_string())]
+            rule.variants[0].ops,
+            vec![ShapeOp::Rule("BrickWall".into())]
         );
-        assert!((rule.variants[1].0 - 0.30).abs() < 1e-9);
+        assert!((rule.variants[1].weight().unwrap() - 0.30).abs() < 1e-9);
         assert_eq!(
-            rule.variants[1].1,
-            vec![ShapeOp::Rule("GlassCurtain".to_string())]
+            rule.variants[1].ops,
+            vec![ShapeOp::Rule("GlassCurtain".into())]
         );
     }
 
@@ -1241,8 +2038,8 @@ mod tests {
         // `|` inside braces must not split the alternative
         let rule = parse_rule("R --> 50% Split(X) { ~1: A | ~1: B } | 50% I(Solid)").unwrap();
         assert_eq!(rule.variants.len(), 2);
-        assert_eq!(rule.variants[0].1.len(), 1); // the Split op
-        assert_eq!(rule.variants[1].1.len(), 1); // I(Solid)
+        assert_eq!(rule.variants[0].ops.len(), 1); // the Split op
+        assert_eq!(rule.variants[1].ops.len(), 1); // I(Solid)
     }
 
     #[test]
@@ -1267,6 +2064,7 @@ mod tests {
     fn test_grammar_rule_ops_empty_variants_returns_empty() {
         let rule = GrammarRule {
             name: "Empty".to_string(),
+            params: vec![],
             variants: vec![],
         };
         assert_eq!(rule.ops(), &[] as &[ShapeOp]);
@@ -1290,7 +2088,7 @@ mod tests {
         let rule = parse_rule(r#"Lot --> I("Wall|Door")"#).unwrap();
         assert_eq!(rule.variants.len(), 1);
         assert_eq!(
-            rule.variants[0].1,
+            rule.variants[0].ops,
             vec![ShapeOp::I("Wall|Door".to_string())]
         );
     }
@@ -1300,8 +2098,8 @@ mod tests {
         // `/* { */` must not increment brace depth, so the top-level `|` is still found.
         let rule = parse_rule("Facade --> 50% Extrude(10) /* { */ | 50% I(Solid)").unwrap();
         assert_eq!(rule.variants.len(), 2);
-        assert!((rule.variants[0].0 - 0.50).abs() < 1e-9);
-        assert!((rule.variants[1].0 - 0.50).abs() < 1e-9);
+        assert!((rule.variants[0].weight().unwrap() - 0.50).abs() < 1e-9);
+        assert!((rule.variants[1].weight().unwrap() - 0.50).abs() < 1e-9);
     }
 
     // ── Issue 2: unreachable ops after terminal/branching op are rejected ──────
@@ -1370,8 +2168,11 @@ mod tests {
     fn test_single_variant_with_weight_prefix() {
         let rule = parse_rule("Lot --> 100% Extrude(10)").unwrap();
         assert_eq!(rule.variants.len(), 1);
-        assert!((rule.variants[0].0 - 1.0).abs() < 1e-9);
-        assert_eq!(rule.variants[0].1, vec![ShapeOp::Extrude(10.0)]);
+        assert!((rule.variants[0].weight().unwrap() - 1.0).abs() < 1e-9);
+        assert_eq!(
+            rule.variants[0].ops,
+            vec![ShapeOp::Extrude(Expr::lit(10.0))]
+        );
     }
 
     // ── Issue 5: non-positive scale values are rejected ───────────────────────
@@ -1429,7 +2230,7 @@ mod tests {
         let ShapeOp::Offset { distance, cases } = &ops[0] else {
             panic!("expected Offset");
         };
-        assert!((*distance - (-0.2)).abs() < 1e-9);
+        assert!((distance.as_lit().unwrap() - (-0.2)).abs() < 1e-9);
         assert_eq!(cases.len(), 2);
         assert_eq!(cases[0].selector, OffsetSelector::Inside);
         assert_eq!(cases[0].rule, "Glass");
@@ -1448,12 +2249,12 @@ mod tests {
     fn test_parse_roof_gable_no_overhang() {
         let ops = parse_ops("Roof(Gable, 30) { Slope: Tiles | GableEnd: Bricks }").unwrap();
         assert_eq!(ops.len(), 1);
-        let ShapeOp::Roof { config, cases } = &ops[0] else {
+        let ShapeOp::Roof { spec, cases } = &ops[0] else {
             panic!("expected Roof");
         };
-        assert_eq!(config.roof_type, RoofType::Gable);
-        assert!((config.pitch - 30.0).abs() < 1e-9);
-        assert!(config.overhang.abs() < 1e-9);
+        assert_eq!(spec.roof_type, RoofType::Gable);
+        assert!((spec.pitch.as_lit().unwrap() - 30.0).abs() < 1e-9);
+        assert!(spec.overhang.as_lit().unwrap().abs() < 1e-9);
         assert_eq!(cases.len(), 2);
         assert_eq!(cases[0].selector, RoofFaceSelector::Slope);
         assert_eq!(cases[1].selector, RoofFaceSelector::GableEnd);
@@ -1462,12 +2263,12 @@ mod tests {
     #[test]
     fn test_parse_roof_hip_with_overhang() {
         let ops = parse_ops("Roof(Hip, 45, 0.5) { Slope: Tiles }").unwrap();
-        let ShapeOp::Roof { config, .. } = &ops[0] else {
+        let ShapeOp::Roof { spec, .. } = &ops[0] else {
             panic!("expected Roof");
         };
-        assert_eq!(config.roof_type, RoofType::Hip);
-        assert!((config.pitch - 45.0).abs() < 1e-9);
-        assert!((config.overhang - 0.5).abs() < 1e-9);
+        assert_eq!(spec.roof_type, RoofType::Hip);
+        assert!((spec.pitch.as_lit().unwrap() - 45.0).abs() < 1e-9);
+        assert!((spec.overhang.as_lit().unwrap() - 0.5).abs() < 1e-9);
     }
 
     #[test]

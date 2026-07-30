@@ -1,6 +1,7 @@
 use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};
+use symbios_shape::expr::Expr;
 use symbios_shape::grammar::parse_ops;
 use symbios_shape::ops::{Axis, ShapeOp, SplitSize, SplitSlot};
 use symbios_shape::{Interpreter, Quat, Scope, Vec3};
@@ -8,7 +9,7 @@ use symbios_shape::{Interpreter, Quat, Scope, Vec3};
 fn make_slot(size: SplitSize, rule: &str) -> SplitSlot {
     SplitSlot {
         size,
-        rule: rule.to_string(),
+        rule: rule.into(),
     }
 }
 
@@ -25,10 +26,10 @@ fn bench_simple_building(c: &mut Criterion) {
                 "Lot",
                 vec![ShapeOp::Split {
                     axis: Axis::Y,
-                    slots: vec![
-                        make_slot(SplitSize::Absolute(3.0), "Ground"),
-                        make_slot(SplitSize::Floating(1.0), "Upper"),
-                        make_slot(SplitSize::Absolute(2.0), "Roof"),
+                    entries: vec![
+                        make_slot(SplitSize::abs(3.0), "Ground").into(),
+                        make_slot(SplitSize::float(1.0), "Upper").into(),
+                        make_slot(SplitSize::abs(2.0), "Roof").into(),
                     ],
                     snap: None,
                 }],
@@ -37,16 +38,16 @@ fn bench_simple_building(c: &mut Criterion) {
                 "Ground",
                 vec![ShapeOp::Repeat {
                     axis: Axis::X,
-                    tile_sizes: vec![2.0],
-                    rule: "ShopWindow".to_string(),
+                    tile_sizes: vec![Expr::lit(2.0)],
+                    rule: "ShopWindow".into(),
                 }],
             );
             interp.add_rule(
                 "Upper",
                 vec![ShapeOp::Repeat {
                     axis: Axis::X,
-                    tile_sizes: vec![2.0],
-                    rule: "Window".to_string(),
+                    tile_sizes: vec![Expr::lit(2.0)],
+                    rule: "Window".into(),
                 }],
             );
 
@@ -76,9 +77,9 @@ fn bench_deep_split(c: &mut Criterion) {
                     format!("Split{}", d),
                     vec![ShapeOp::Split {
                         axis: Axis::X,
-                        slots: vec![
-                            make_slot(SplitSize::Floating(1.0), &next),
-                            make_slot(SplitSize::Floating(1.0), &next),
+                        entries: vec![
+                            make_slot(SplitSize::float(1.0), &next).into(),
+                            make_slot(SplitSize::float(1.0), &next).into(),
                         ],
                         snap: None,
                     }],

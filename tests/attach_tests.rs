@@ -20,7 +20,7 @@ fn run_attach(world_axis: Vec3) -> Vec<symbios_shape::model::Terminal> {
             world_axis,
             cases: vec![AttachCase {
                 selector: AttachSelector::Surface,
-                rule: "Dormer".to_string(),
+                rule: "Dormer".into(),
             }],
         }],
     );
@@ -126,7 +126,7 @@ fn attach_all_selector_falls_through_to_surface() {
             world_axis: Vec3::Y,
             cases: vec![AttachCase {
                 selector: AttachSelector::All,
-                rule: "Dormer".to_string(),
+                rule: "Dormer".into(),
             }],
         }],
     );
@@ -146,7 +146,7 @@ fn attach_zero_axis_rejected() {
             world_axis: Vec3::ZERO,
             cases: vec![AttachCase {
                 selector: AttachSelector::Surface,
-                rule: "X".to_string(),
+                rule: "X".into(),
             }],
         }],
     );
@@ -165,7 +165,7 @@ fn attach_nan_axis_rejected() {
             world_axis: Vec3::new(f64::NAN, 1.0, 0.0),
             cases: vec![AttachCase {
                 selector: AttachSelector::Surface,
-                rule: "X".to_string(),
+                rule: "X".into(),
             }],
         }],
     );

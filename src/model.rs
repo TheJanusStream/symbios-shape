@@ -161,6 +161,10 @@ pub struct Terminal {
     /// Volumetric mass properties (mass / centroid / inertia tensor), populated
     /// when `material` carries a `density`. Always `None` otherwise.
     pub mass_properties: Option<MassProperties>,
+    /// Occlusion label stamped by `Label("...")` — lets `IfClear`/`IfOccluded`
+    /// and friends test against one named class of terminals only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 impl Terminal {
@@ -171,6 +175,7 @@ impl Terminal {
             face_profile: FaceProfile::Rectangle,
             material: None,
             mass_properties: None,
+            label: None,
         }
     }
 
@@ -184,6 +189,7 @@ impl Terminal {
             face_profile,
             material: None,
             mass_properties: None,
+            label: None,
         }
     }
 
@@ -205,6 +211,7 @@ impl Terminal {
             face_profile,
             material,
             mass_properties,
+            label: None,
         }
     }
 }

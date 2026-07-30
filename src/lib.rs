@@ -10,14 +10,17 @@
 //! ## Key Features
 //!
 //! - **Lightweight**: Depends on `glam` (math), `nom` (parsing), `rand` (stochastic rules), `thiserror`, `serde`, and `symbios-genetics` — no engine or runtime required.
-//! - **CGA-Compatible Operations**: `Extrude`, `Split` (with optional `snap=` binding), `Comp`, `Repeat`, `Taper`, `Scale`, `Translate`, `Rotate`, `Align`, `Offset`, `Roof`, `Attach`, `Polygon`, `RegSnap`, `IfClear`, `IfOccluded`, `I`, `Mat`.
-//! - **15 Roof Types**: Pyramid, Shed, Gable, Hip, Flat, OpenGable, BoxGable, PyramidHip, Butterfly, MShaped, Gambrel, Mansard, Saltbox, Jerkinhead, DutchGable.
-//! - **Flexible Split Sizing**: Absolute, relative (`'`), and floating (`~`) modes.
+//! - **CGA-Compatible Operations**: `Extrude`, `Split` (snap-aware, with `{ … }*` rhythm groups), `SplitArea`, `Fit`, `Repeat`, `Comp(Faces|Edges)`, `Taper`, `Scale`, `Size`, `Center`, `Translate`, `Rotate`, `Align`, `Mirror`, `Offset` (inset/outset), `ShapeL`/`ShapeU`, `Roof`, `Attach`, `Scatter`, `Polygon`, `RegSnap`, `Label`, `IfClear`/`IfOccluded`/`IfInside`/`IfTouches`, `Pick`, `I`, `Mat`, and the reserved `NIL` vanish rule.
+//! - **Expression Language**: every numeric argument accepts arithmetic, comparisons, logicals, `rand(min, max)` and friends, plus `scope.x/y/z`, `split.i`, `split.n`, `depth`, rule parameters, and `attr`/`const` names.
+//! - **Rules with Parameters and Guards**: `Spire(n) --> when(n == 0): … | else: …` alongside weighted stochastic variants (`70% A | else: B`).
+//! - **Per-Shape Seed Streams**: derivations are pure functions of `(grammar, root scope, seed)` — queue-order independent, and editing one subtree re-rolls only that subtree.
+//! - **Grammar Statements**: `attr` / `const` declarations and `style … extends …` override sets; hosts steer with [`Interpreter::set_attr`] / [`Interpreter::set_style`].
+//! - **15 Roof Types**: Pyramid, Shed, Gable, Hip, Flat, OpenGable, BoxGable, PyramidHip, Butterfly, MShaped, Gambrel, Mansard, Saltbox, Jerkinhead, DutchGable — with `height=`, `ridge=`, fascia bands, and Shed's `Back` northlight face.
 //! - **Rich Face Profiles**: [`FaceProfile`] describes each terminal's cross-section (Rectangle, Taper, Triangle, Trapezoid, Polygon).
 //! - **Mass Model**: [`Material`] `{ id, density }` + [`MassProperties`] `{ mass, centroid, inertia }` computed on [`Terminal`] for physics / LOD / IK consumers.
-//! - **Snap-Lines + Occlusion Queries**: `RegSnap` records face planes; `Split(snap=...)` aligns to them. `IfClear` / `IfOccluded` gate sub-rules on OBB overlap with already-emitted terminals; the same overlap test is exposed at runtime via [`ShapeModel::query`] → [`TerminalQuery`] and the free function [`obb_overlap`].
-//! - **Genetic Evolution**: [`genetics::ShapeGenotype`] wraps the rule table for `symbios-genetics` algorithms (Gaussian-jitter mutation, BLX-α crossover).
-//! - **Bevy-Ready Output**: [`ShapeModel`] containing [`Terminal`] nodes with scope, mesh_id, face_profile, material, and mass_properties.
+//! - **Snap-Lines + Occlusion Queries**: `RegSnap` records face planes; `Split(snap=...)` aligns to them. The occlusion conditionals gate sub-rules on (optionally labelled) OBB relations with already-emitted terminals; the same overlap test is exposed at runtime via [`ShapeModel::query`] → [`TerminalQuery`] and the free function [`obb_overlap`].
+//! - **Genetic Evolution**: [`genetics::ShapeGenotype`] wraps the rule table for `symbios-genetics` algorithms (literal-leaf Gaussian mutation, BLX-α crossover).
+//! - **Bevy-Ready Output**: [`ShapeModel`] containing [`Terminal`] nodes with scope, mesh_id, face_profile, material, mass_properties, and occlusion label.
 //!
 //! ## Example
 //!
@@ -43,6 +46,7 @@
 //! ```
 
 pub mod error;
+pub mod expr;
 pub mod genetics;
 pub mod grammar;
 pub mod interpreter;

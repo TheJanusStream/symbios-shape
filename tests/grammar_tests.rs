@@ -1,3 +1,4 @@
+use symbios_shape::expr::Expr;
 use symbios_shape::grammar::{parse_ops, parse_rule};
 use symbios_shape::ops::{Axis, CompTarget, FaceSelector, ShapeOp, SplitSize};
 
@@ -6,13 +7,13 @@ use symbios_shape::ops::{Axis, CompTarget, FaceSelector, ShapeOp, SplitSize};
 #[test]
 fn parse_extrude_integer() {
     let ops = parse_ops("Extrude(5)").unwrap();
-    assert_eq!(ops, vec![ShapeOp::Extrude(5.0)]);
+    assert_eq!(ops, vec![ShapeOp::Extrude(Expr::lit(5.0))]);
 }
 
 #[test]
 fn parse_extrude_float() {
     let ops = parse_ops("Extrude(3.75)").unwrap();
-    assert_eq!(ops, vec![ShapeOp::Extrude(3.75)]);
+    assert_eq!(ops, vec![ShapeOp::Extrude(Expr::lit(3.75))]);
 }
 
 #[test]
@@ -44,35 +45,38 @@ fn parse_taper_out_of_range() {
 #[test]
 fn parse_split_x_absolute() {
     let ops = parse_ops("Split(X) { 3.0: Left | 7.0: Right }").unwrap();
-    let ShapeOp::Split { axis, slots, .. } = &ops[0] else {
+    let ShapeOp::Split { axis, entries, .. } = &ops[0] else {
         panic!()
     };
+    let slots: Vec<_> = entries.iter().filter_map(|e| e.as_slot()).collect();
     assert_eq!(*axis, Axis::X);
-    assert_eq!(slots[0].size, SplitSize::Absolute(3.0));
+    assert_eq!(slots[0].size, SplitSize::abs(3.0));
     assert_eq!(slots[0].rule, "Left");
-    assert_eq!(slots[1].size, SplitSize::Absolute(7.0));
+    assert_eq!(slots[1].size, SplitSize::abs(7.0));
     assert_eq!(slots[1].rule, "Right");
 }
 
 #[test]
 fn parse_split_z_floating() {
     let ops = parse_ops("Split(Z) { ~2.0: Front | ~1.0: Back }").unwrap();
-    let ShapeOp::Split { axis, slots, .. } = &ops[0] else {
+    let ShapeOp::Split { axis, entries, .. } = &ops[0] else {
         panic!()
     };
+    let slots: Vec<_> = entries.iter().filter_map(|e| e.as_slot()).collect();
     assert_eq!(*axis, Axis::Z);
-    assert_eq!(slots[0].size, SplitSize::Floating(2.0));
-    assert_eq!(slots[1].size, SplitSize::Floating(1.0));
+    assert_eq!(slots[0].size, SplitSize::float(2.0));
+    assert_eq!(slots[1].size, SplitSize::float(1.0));
 }
 
 #[test]
 fn parse_split_relative_sizes() {
     let ops = parse_ops("Split(Y) { '0.25: A | '0.75: B }").unwrap();
-    let ShapeOp::Split { slots, .. } = &ops[0] else {
+    let ShapeOp::Split { entries, .. } = &ops[0] else {
         panic!()
     };
-    assert_eq!(slots[0].size, SplitSize::Relative(0.25));
-    assert_eq!(slots[1].size, SplitSize::Relative(0.75));
+    let slots: Vec<_> = entries.iter().filter_map(|e| e.as_slot()).collect();
+    assert_eq!(slots[0].size, SplitSize::rel(0.25));
+    assert_eq!(slots[1].size, SplitSize::rel(0.75));
 }
 
 #[test]
@@ -84,9 +88,10 @@ fn parse_split_trailing_pipe_allowed() {
 #[test]
 fn parse_split_quoted_rule_name() {
     let ops = parse_ops(r#"Split(Y) { 3.0: "Ground Floor" | ~1.0: Upper }"#).unwrap();
-    let ShapeOp::Split { slots, .. } = &ops[0] else {
+    let ShapeOp::Split { entries, .. } = &ops[0] else {
         panic!()
     };
+    let slots: Vec<_> = entries.iter().filter_map(|e| e.as_slot()).collect();
     assert_eq!(slots[0].rule, "Ground Floor");
 }
 
@@ -99,8 +104,8 @@ fn parse_repeat_x() {
         ops[0],
         ShapeOp::Repeat {
             axis: Axis::X,
-            tile_sizes: vec![2.5],
-            rule: "Window".to_string()
+            tile_sizes: vec![Expr::lit(2.5)],
+            rule: "Window".into()
         }
     );
 }
@@ -117,8 +122,8 @@ fn parse_repeat_tile_size_list() {
         ops[0],
         ShapeOp::Repeat {
             axis: Axis::X,
-            tile_sizes: vec![2.0, 1.5, 3.0],
-            rule: "Window".to_string()
+            tile_sizes: vec![Expr::lit(2.0), Expr::lit(1.5), Expr::lit(3.0)],
+            rule: "Window".into()
         }
     );
 }
@@ -130,8 +135,8 @@ fn parse_repeat_single_element_list() {
         ops[0],
         ShapeOp::Repeat {
             axis: Axis::Y,
-            tile_sizes: vec![4.0],
-            rule: "Floor".to_string()
+            tile_sizes: vec![Expr::lit(4.0)],
+            rule: "Floor".into()
         }
     );
 }
@@ -201,7 +206,7 @@ fn parse_instance_unquoted() {
 #[test]
 fn parse_rule_ref_simple() {
     let ops = parse_ops("Facade").unwrap();
-    assert_eq!(ops[0], ShapeOp::Rule("Facade".to_string()));
+    assert_eq!(ops[0], ShapeOp::Rule("Facade".into()));
 }
 
 // ── Named grammar rule ────────────────────────────────────────────────────────
@@ -211,7 +216,7 @@ fn parse_named_rule_round_trip() {
     let rule = parse_rule("Lot --> Extrude(10) Split(Y) { ~1: Floor | 2: Roof }").unwrap();
     assert_eq!(rule.name, "Lot");
     assert_eq!(rule.ops().len(), 2);
-    assert_eq!(rule.ops()[0], ShapeOp::Extrude(10.0));
+    assert_eq!(rule.ops()[0], ShapeOp::Extrude(Expr::lit(10.0)));
 }
 
 // ── Multi-op sequences ────────────────────────────────────────────────────────

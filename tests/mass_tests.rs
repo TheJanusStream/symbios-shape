@@ -4,6 +4,7 @@
 //! that mass propagates through `Mat` + branching ops (`Split`, `Comp`, `Repeat`),
 //! and that omitting density leaves `mass_properties = None`.
 
+use symbios_shape::expr::Expr;
 use symbios_shape::grammar::parse_ops;
 use symbios_shape::model::{Material, compute_mass_properties};
 use symbios_shape::ops::{Axis, ShapeOp, SplitSize, SplitSlot};
@@ -223,15 +224,17 @@ fn mass_propagates_through_split() {
             ShapeOp::Mat(Material::with_density("Brick", 2000.0)),
             ShapeOp::Split {
                 axis: Axis::Y,
-                slots: vec![
+                entries: vec![
                     SplitSlot {
-                        size: SplitSize::Absolute(2.0),
-                        rule: "Floor".to_string(),
-                    },
+                        size: SplitSize::abs(2.0),
+                        rule: "Floor".into(),
+                    }
+                    .into(),
                     SplitSlot {
-                        size: SplitSize::Absolute(3.0),
-                        rule: "Floor".to_string(),
-                    },
+                        size: SplitSize::abs(3.0),
+                        rule: "Floor".into(),
+                    }
+                    .into(),
                 ],
                 snap: None,
             },
@@ -291,8 +294,8 @@ fn mass_propagates_through_repeat() {
             ShapeOp::Mat(Material::with_density("Wood", 700.0)),
             ShapeOp::Repeat {
                 axis: Axis::X,
-                tile_sizes: vec![1.0],
-                rule: "Tile".to_string(),
+                tile_sizes: vec![Expr::lit(1.0)],
+                rule: "Tile".into(),
             },
         ],
     );

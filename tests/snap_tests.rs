@@ -82,15 +82,17 @@ fn snap_split_aligns_to_registered_plane() {
         "Lot",
         vec![ShapeOp::Split {
             axis: Axis::Y,
-            slots: vec![
+            entries: vec![
                 SplitSlot {
-                    size: SplitSize::Absolute(5.0),
-                    rule: "Ground".to_string(),
-                },
+                    size: SplitSize::abs(5.0),
+                    rule: "Ground".into(),
+                }
+                .into(),
                 SplitSlot {
-                    size: SplitSize::Absolute(5.0),
-                    rule: "Upper".to_string(),
-                },
+                    size: SplitSize::abs(5.0),
+                    rule: "Upper".into(),
+                }
+                .into(),
             ],
             snap: None,
         }],
@@ -99,15 +101,17 @@ fn snap_split_aligns_to_registered_plane() {
         "Ground",
         vec![ShapeOp::Split {
             axis: Axis::X,
-            slots: vec![
+            entries: vec![
                 SplitSlot {
-                    size: SplitSize::Absolute(5.0),
-                    rule: "GroundLeft".to_string(),
-                },
+                    size: SplitSize::abs(5.0),
+                    rule: "GroundLeft".into(),
+                }
+                .into(),
                 SplitSlot {
-                    size: SplitSize::Absolute(5.0),
-                    rule: "GroundRight".to_string(),
-                },
+                    size: SplitSize::abs(5.0),
+                    rule: "GroundRight".into(),
+                }
+                .into(),
             ],
             snap: None,
         }],
@@ -123,22 +127,24 @@ fn snap_split_aligns_to_registered_plane() {
     interp.add_rule("GroundRight", vec![ShapeOp::I("RightFloor".to_string())]);
     // Indirection: Upper delegates to UpperImpl. This makes UpperImpl pop
     // one BFS step later, after the GroundLeft RegSnap has run.
-    interp.add_rule("Upper", vec![ShapeOp::Rule("UpperImpl".to_string())]);
+    interp.add_rule("Upper", vec![ShapeOp::Rule("UpperImpl".into())]);
     interp.add_rule(
         "UpperImpl",
         vec![ShapeOp::Split {
             axis: Axis::X,
-            slots: vec![
+            entries: vec![
                 // Without snap → boundary at X=4.5; with snap="bays" + tol=1
                 // it must snap to X=5 (Ground bay's right edge).
                 SplitSlot {
-                    size: SplitSize::Absolute(4.5),
-                    rule: "UpperBay".to_string(),
-                },
+                    size: SplitSize::abs(4.5),
+                    rule: "UpperBay".into(),
+                }
+                .into(),
                 SplitSlot {
-                    size: SplitSize::Absolute(5.5),
-                    rule: "UpperBay".to_string(),
-                },
+                    size: SplitSize::abs(5.5),
+                    rule: "UpperBay".into(),
+                }
+                .into(),
             ],
             snap: Some(SnapBinding {
                 label: "bays".to_string(),
@@ -180,15 +186,17 @@ fn snap_split_does_nothing_when_outside_tolerance() {
         "Lot",
         vec![ShapeOp::Split {
             axis: Axis::Y,
-            slots: vec![
+            entries: vec![
                 SplitSlot {
-                    size: SplitSize::Absolute(5.0),
-                    rule: "Ground".to_string(),
-                },
+                    size: SplitSize::abs(5.0),
+                    rule: "Ground".into(),
+                }
+                .into(),
                 SplitSlot {
-                    size: SplitSize::Absolute(5.0),
-                    rule: "Upper".to_string(),
-                },
+                    size: SplitSize::abs(5.0),
+                    rule: "Upper".into(),
+                }
+                .into(),
             ],
             snap: None,
         }],
@@ -197,15 +205,17 @@ fn snap_split_does_nothing_when_outside_tolerance() {
         "Ground",
         vec![ShapeOp::Split {
             axis: Axis::X,
-            slots: vec![
+            entries: vec![
                 SplitSlot {
-                    size: SplitSize::Absolute(5.0),
-                    rule: "GL".to_string(),
-                },
+                    size: SplitSize::abs(5.0),
+                    rule: "GL".into(),
+                }
+                .into(),
                 SplitSlot {
-                    size: SplitSize::Absolute(5.0),
-                    rule: "GR".to_string(),
-                },
+                    size: SplitSize::abs(5.0),
+                    rule: "GR".into(),
+                }
+                .into(),
             ],
             snap: None,
         }],
@@ -218,20 +228,22 @@ fn snap_split_does_nothing_when_outside_tolerance() {
         ],
     );
     interp.add_rule("GR", vec![ShapeOp::I("RightFloor".to_string())]);
-    interp.add_rule("Upper", vec![ShapeOp::Rule("UpperImpl".to_string())]);
+    interp.add_rule("Upper", vec![ShapeOp::Rule("UpperImpl".into())]);
     interp.add_rule(
         "UpperImpl",
         vec![ShapeOp::Split {
             axis: Axis::X,
-            slots: vec![
+            entries: vec![
                 SplitSlot {
-                    size: SplitSize::Absolute(4.5),
-                    rule: "UB".to_string(),
-                },
+                    size: SplitSize::abs(4.5),
+                    rule: "UB".into(),
+                }
+                .into(),
                 SplitSlot {
-                    size: SplitSize::Absolute(5.5),
-                    rule: "UB".to_string(),
-                },
+                    size: SplitSize::abs(5.5),
+                    rule: "UB".into(),
+                }
+                .into(),
             ],
             snap: Some(SnapBinding {
                 label: "bays".to_string(),
@@ -272,15 +284,17 @@ fn snap_split_default_tolerance_is_5pct_of_axis() {
         "Lot",
         vec![ShapeOp::Split {
             axis: Axis::Y,
-            slots: vec![
+            entries: vec![
                 SplitSlot {
-                    size: SplitSize::Absolute(5.0),
-                    rule: "Ground".to_string(),
-                },
+                    size: SplitSize::abs(5.0),
+                    rule: "Ground".into(),
+                }
+                .into(),
                 SplitSlot {
-                    size: SplitSize::Absolute(5.0),
-                    rule: "Upper".to_string(),
-                },
+                    size: SplitSize::abs(5.0),
+                    rule: "Upper".into(),
+                }
+                .into(),
             ],
             snap: None,
         }],
@@ -289,15 +303,17 @@ fn snap_split_default_tolerance_is_5pct_of_axis() {
         "Ground",
         vec![ShapeOp::Split {
             axis: Axis::X,
-            slots: vec![
+            entries: vec![
                 SplitSlot {
-                    size: SplitSize::Absolute(5.0),
-                    rule: "GL".to_string(),
-                },
+                    size: SplitSize::abs(5.0),
+                    rule: "GL".into(),
+                }
+                .into(),
                 SplitSlot {
-                    size: SplitSize::Absolute(5.0),
-                    rule: "GR".to_string(),
-                },
+                    size: SplitSize::abs(5.0),
+                    rule: "GR".into(),
+                }
+                .into(),
             ],
             snap: None,
         }],
@@ -310,20 +326,22 @@ fn snap_split_default_tolerance_is_5pct_of_axis() {
         ],
     );
     interp.add_rule("GR", vec![ShapeOp::I("RightFloor".to_string())]);
-    interp.add_rule("Upper", vec![ShapeOp::Rule("UpperImpl".to_string())]);
+    interp.add_rule("Upper", vec![ShapeOp::Rule("UpperImpl".into())]);
     interp.add_rule(
         "UpperImpl",
         vec![ShapeOp::Split {
             axis: Axis::X,
-            slots: vec![
+            entries: vec![
                 SplitSlot {
-                    size: SplitSize::Absolute(4.6),
-                    rule: "UB".to_string(),
-                },
+                    size: SplitSize::abs(4.6),
+                    rule: "UB".into(),
+                }
+                .into(),
                 SplitSlot {
-                    size: SplitSize::Absolute(5.4),
-                    rule: "UB".to_string(),
-                },
+                    size: SplitSize::abs(5.4),
+                    rule: "UB".into(),
+                }
+                .into(),
             ],
             snap: Some(SnapBinding {
                 label: "bays".to_string(),
@@ -352,11 +370,16 @@ fn snap_split_default_tolerance_is_5pct_of_axis() {
 #[test]
 fn snap_split_grammar_syntax() {
     let ops = parse_ops("Split(X, snap=\"bays\", tol=1.0) { 4.5: A | 5.5: B }").unwrap();
-    let ShapeOp::Split { axis, slots, snap } = &ops[0] else {
+    let ShapeOp::Split {
+        axis,
+        entries,
+        snap,
+    } = &ops[0]
+    else {
         panic!("expected Split");
     };
     assert_eq!(*axis, Axis::X);
-    assert_eq!(slots.len(), 2);
+    assert_eq!(entries.len(), 2);
     let snap = snap.as_ref().expect("snap binding");
     assert_eq!(snap.label, "bays");
     assert_eq!(snap.tolerance, Some(1.0));
@@ -383,15 +406,17 @@ fn snap_split_with_no_matching_label_leaves_boundaries_intact() {
             ShapeOp::RegSnap("ignored".to_string()),
             ShapeOp::Split {
                 axis: Axis::X,
-                slots: vec![
+                entries: vec![
                     SplitSlot {
-                        size: SplitSize::Absolute(4.5),
-                        rule: "A".to_string(),
-                    },
+                        size: SplitSize::abs(4.5),
+                        rule: "A".into(),
+                    }
+                    .into(),
                     SplitSlot {
-                        size: SplitSize::Absolute(5.5),
-                        rule: "B".to_string(),
-                    },
+                        size: SplitSize::abs(5.5),
+                        rule: "B".into(),
+                    }
+                    .into(),
                 ],
                 snap: Some(SnapBinding {
                     label: "bays".to_string(),

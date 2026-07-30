@@ -6,6 +6,7 @@
 //!   `overlapping(...)` methods.
 //! - The `IfClear { Rule }` and `IfOccluded { Rule }` grammar ops.
 
+use symbios_shape::expr::Expr;
 use symbios_shape::grammar::parse_ops;
 use symbios_shape::ops::ShapeOp;
 use symbios_shape::query::obb_overlap;
@@ -154,7 +155,8 @@ fn if_clear_emits_when_no_terminal_overlaps() {
     interp.add_rule(
         "R",
         vec![ShapeOp::IfClear {
-            rule: "Window".to_string(),
+            rule: "Window".into(),
+            label: None,
         }],
     );
     interp.add_rule("Window", vec![ShapeOp::I("Window".to_string())]);
@@ -185,9 +187,10 @@ fn if_clear_skips_when_overlapping_terminal_exists() {
         // don't overlap by more than the THIN_HALF_EXTENT epsilon. Make
         // them clearly overlap by translating Maybe down.
         vec![
-            ShapeOp::Translate(Vec3::new(0.0, -2.0, 0.0)),
+            ShapeOp::Translate([Expr::lit(0.0), Expr::lit(-2.0), Expr::lit(0.0)]),
             ShapeOp::IfClear {
-                rule: "Window".to_string(),
+                rule: "Window".into(),
+                label: None,
             },
         ],
     );
@@ -223,9 +226,10 @@ fn if_occluded_emits_when_overlapping_terminal_exists() {
     interp.add_rule(
         "Maybe",
         vec![
-            ShapeOp::Translate(Vec3::new(0.0, -2.0, 0.0)),
+            ShapeOp::Translate([Expr::lit(0.0), Expr::lit(-2.0), Expr::lit(0.0)]),
             ShapeOp::IfOccluded {
-                rule: "Patch".to_string(),
+                rule: "Patch".into(),
+                label: None,
             },
         ],
     );
@@ -247,13 +251,13 @@ fn if_occluded_emits_when_overlapping_terminal_exists() {
 #[test]
 fn if_clear_via_grammar() {
     let ops = parse_ops("IfClear { Window }").unwrap();
-    assert!(matches!(ops[0], ShapeOp::IfClear { ref rule } if rule == "Window"));
+    assert!(matches!(ops[0], ShapeOp::IfClear { ref rule, .. } if rule == "Window"));
 }
 
 #[test]
 fn if_occluded_via_grammar() {
     let ops = parse_ops("IfOccluded { Patch }").unwrap();
-    assert!(matches!(ops[0], ShapeOp::IfOccluded { ref rule } if rule == "Patch"));
+    assert!(matches!(ops[0], ShapeOp::IfOccluded { ref rule, .. } if rule == "Patch"));
 }
 
 #[test]
@@ -271,7 +275,8 @@ fn if_clear_emits_when_only_disjoint_terminals_exist() {
     interp.add_rule(
         "Near",
         vec![ShapeOp::IfClear {
-            rule: "Window".to_string(),
+            rule: "Window".into(),
+            label: None,
         }],
     );
     interp.add_rule("Window", vec![ShapeOp::I("Window".to_string())]);

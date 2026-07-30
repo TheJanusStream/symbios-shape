@@ -218,6 +218,58 @@ fn obb_overlap_impl(a: &Obb, b: &Obb) -> bool {
 }
 
 /// Convenience wrapper: tests overlap between a scope and a terminal's scope.
+/// True when every corner of `scope` lies inside `terminal`'s OBB
+/// (surface-inclusive with a tiny tolerance).
+pub(crate) fn scope_inside_terminal(scope: &Scope, terminal: &Terminal) -> bool {
+    const EPS: f64 = 1e-9;
+    let t = &terminal.scope;
+    let inv = t.rotation.inverse();
+    let half = t.size / 2.0;
+    let t_center = t.position + t.rotation * half;
+    for ix in 0..2 {
+        for iy in 0..2 {
+            for iz in 0..2 {
+                let corner_local = crate::scope::Vec3::new(
+                    ix as f64 * scope.size.x,
+                    iy as f64 * scope.size.y,
+                    iz as f64 * scope.size.z,
+                );
+                let world = scope.position + scope.rotation * corner_local;
+                let in_t = inv * (world - t_center);
+                if in_t.x.abs() > half.x + EPS
+                    || in_t.y.abs() > half.y + EPS
+                    || in_t.z.abs() > half.z + EPS
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// True when `scope` is in surface contact with `terminal`: overlapping when
+/// grown by a hair, but not when shrunk by one.
+pub(crate) fn scope_touches_terminal(scope: &Scope, terminal: &Terminal) -> bool {
+    const HAIR: f64 = 1e-6;
+    let grown = inflate_scope(scope, HAIR);
+    let shrunk = inflate_scope(scope, -HAIR);
+    scope_obb_overlaps_terminal(&grown, terminal) && !scope_obb_overlaps_terminal(&shrunk, terminal)
+}
+
+/// Grows (or shrinks, negative `d`) a scope by `d` on every face, keeping
+/// its centre fixed. Sizes floor at zero.
+fn inflate_scope(scope: &Scope, d: f64) -> Scope {
+    let delta = crate::scope::Vec3::splat(d);
+    let new_size = (scope.size + delta * 2.0).max(crate::scope::Vec3::ZERO);
+    let shift = (scope.size - new_size) / 2.0;
+    Scope::new(
+        scope.position + scope.rotation * shift,
+        scope.rotation,
+        new_size,
+    )
+}
+
 pub(crate) fn scope_obb_overlaps_terminal(scope: &Scope, terminal: &Terminal) -> bool {
     obb_overlap(scope, &terminal.scope)
 }
