@@ -1305,15 +1305,33 @@ fn apply_roof(
             let clip_run = (tier * depth / 2.0).clamp(0.0, max_clip - 1e-3);
 
             let eave_w = width + 2.0 * o;
-            let top_w = (eave_w - 2.0 * clip_run).max(0.0);
 
             let slope_len = (depth / 2.0 + o) / cos_a;
 
-            let slope_profile = if top_w > 1e-9 {
-                FaceProfile::Trapezoid {
-                    top_width: top_w / eave_w,
-                    offset_x: clip_run / eave_w,
-                }
+            // The clipped slope is a HEXAGON, not a trapezoid. The clip
+            // diagonal does not run to the eave corner: it runs from the
+            // ridge end down to the hip-let's base corner, which sits on
+            // the verge (`o` outboard of the end wall) at the height where
+            // the hip-let eave springs. A trapezoid whose clip is measured
+            // from the overhung panel edge — correct for DutchGable, whose
+            // hip diagonals really do start at the overhung eave corner —
+            // overshoots the ridge end by `o` and opens an `o`-wide sliver
+            // gap along each clip diagonal (#39). Outline, panel-local and
+            // normalised: the full eave edge, a short verge edge up each
+            // side to the hip-let corner level, a clip diagonal up to each
+            // ridge end, and the ridge-span top edge between them.
+            let ridge_span = width - 2.0 * clip_run;
+            let slope_profile = if ridge_span > 1e-9 {
+                let verge_y = (depth / 2.0 - clip_run) / (depth / 2.0 + o);
+                let top_inset = (clip_run + o) / eave_w;
+                FaceProfile::Polygon(vec![
+                    glam::DVec2::new(0.0, 0.0),
+                    glam::DVec2::new(1.0, 0.0),
+                    glam::DVec2::new(1.0, verge_y),
+                    glam::DVec2::new(1.0 - top_inset, 1.0),
+                    glam::DVec2::new(top_inset, 1.0),
+                    glam::DVec2::new(0.0, verge_y),
+                ])
             } else {
                 FaceProfile::Triangle { peak_offset: 0.5 }
             };

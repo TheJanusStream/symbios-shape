@@ -442,9 +442,13 @@ pub struct RoofConfig {
     pub ridge_offset: f64,
     /// Thickness of the roof fascia edge in world units. Default `0.0` (flat panels).
     pub fascia_depth: f64,
-    /// Normalised height at which the pitch break occurs for `Gambrel`, `Mansard`,
-    /// `Jerkinhead`, and `DutchGable`. `0.5` means the break is at half the eave-to-ridge
-    /// distance. `None` uses a type-specific default.
+    /// Normalised tier parameter for `Gambrel`, `Mansard`, `Jerkinhead`, and
+    /// `DutchGable`. For the pitch-break types (`Gambrel`, `Mansard`,
+    /// `DutchGable`) it is the height at which the break occurs: `0.5` means
+    /// the break is at half the eave-to-ridge distance. For `Jerkinhead` it
+    /// is the **fraction of the half-depth that is clipped**: `0.25` clips a
+    /// quarter of each gable end into a hip-let, and larger values clip
+    /// more. `None` uses a type-specific default.
     pub tier_height: Option<f64>,
 }
 

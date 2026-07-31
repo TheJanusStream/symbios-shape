@@ -403,3 +403,123 @@ fn fascia_via_grammar_named_param() {
         4
     );
 }
+
+// ── Jerkinhead closure (#39) ──────────────────────────────────────────────────
+//
+// The clipped slopes must actually MEET the hip-lets. The clip diagonal runs
+// from the ridge end to the hip-let's base corner on the verge, so the slope
+// is a hexagon; the old trapezoid — clipped from the overhung panel edge —
+// overshot the ridge by the overhang and opened an o-wide sliver along each
+// diagonal, a literal hole in the roof.
+
+/// World position of a normalised profile point on a flat panel terminal.
+fn panel_point(t: &symbios_shape::model::Terminal, px: f64, py: f64) -> Vec3 {
+    t.scope.position + t.scope.rotation * Vec3::new(px * t.scope.size.x, py * t.scope.size.y, 0.0)
+}
+
+#[test]
+fn jerkinhead_slopes_close_onto_the_hip_lets() {
+    use symbios_shape::model::FaceProfile;
+
+    let mut cfg = RoofConfig::new(RoofType::Jerkinhead, 33.0);
+    cfg.tier_height = Some(0.28);
+    cfg.overhang = 0.6;
+    let t = run_roof(
+        cfg,
+        vec![
+            case(RoofFaceSelector::Slope, "Slope"),
+            case(RoofFaceSelector::GableEnd, "End"),
+            case(RoofFaceSelector::HipEnd, "Hip"),
+        ],
+    );
+
+    // Every hip-let corner and apex, in world space. Triangle profile:
+    // base corners at (0,0)/(1,0), apex at (peak, 1).
+    let mut hip_points: Vec<Vec3> = Vec::new();
+    for hip in t.iter().filter(|x| x.mesh_id == "Hip") {
+        let FaceProfile::Triangle { peak_offset } = &hip.face_profile else {
+            panic!("hip-let must be a triangle, got {:?}", hip.face_profile);
+        };
+        hip_points.push(panel_point(hip, 0.0, 0.0));
+        hip_points.push(panel_point(hip, 1.0, 0.0));
+        hip_points.push(panel_point(hip, *peak_offset, 1.0));
+    }
+    assert_eq!(hip_points.len(), 6, "expected two hip-lets");
+
+    let near = |p: Vec3| hip_points.iter().any(|h| (*h - p).length() < 1e-6);
+
+    // Each slope is a hexagon whose four clip vertices — two verge-level
+    // corners, two ridge-end corners — all land on hip-let geometry.
+    let slopes: Vec<_> = t.iter().filter(|x| x.mesh_id == "Slope").collect();
+    assert_eq!(slopes.len(), 2);
+    for slope in slopes {
+        let FaceProfile::Polygon(pts) = &slope.face_profile else {
+            panic!(
+                "clipped slope must be a hexagon polygon, got {:?}",
+                slope.face_profile
+            );
+        };
+        assert_eq!(pts.len(), 6, "clipped slope outline must have 6 vertices");
+        // Vertices 2..=5: (1, verge_y), (1-inset, 1), (inset, 1), (0, verge_y).
+        for p in &pts[2..6] {
+            let world = panel_point(slope, p.x, p.y);
+            assert!(
+                near(world),
+                "slope clip vertex ({:.3}, {:.3}) -> {world:?} does not meet \
+                 any hip-let corner or apex — the roof has a hole there",
+                p.x,
+                p.y
+            );
+        }
+    }
+}
+
+#[test]
+fn jerkinhead_closes_on_the_other_ridge_orientation_too() {
+    use symbios_shape::model::FaceProfile;
+
+    // Deep footprint flips the auto ridge to Z, exercising the other branch.
+    let mut interp = Interpreter::new();
+    let mut cfg = RoofConfig::new(RoofType::Jerkinhead, 33.0);
+    cfg.tier_height = Some(0.28);
+    cfg.overhang = 0.5;
+    interp.add_rule(
+        "Lot",
+        vec![ShapeOp::Roof {
+            spec: cfg.into(),
+            cases: vec![
+                case(RoofFaceSelector::Slope, "Slope"),
+                case(RoofFaceSelector::HipEnd, "Hip"),
+                case(RoofFaceSelector::All, "X"),
+            ],
+        }],
+    );
+    let t = interp
+        .derive(
+            Scope::new(Vec3::ZERO, Quat::IDENTITY, Vec3::new(6.0, 5.0, 12.0)),
+            "Lot",
+        )
+        .unwrap()
+        .terminals;
+
+    let mut hip_points: Vec<Vec3> = Vec::new();
+    for hip in t.iter().filter(|x| x.mesh_id == "Hip") {
+        let FaceProfile::Triangle { peak_offset } = &hip.face_profile else {
+            panic!("hip-let must be a triangle");
+        };
+        hip_points.push(panel_point(hip, 0.0, 0.0));
+        hip_points.push(panel_point(hip, 1.0, 0.0));
+        hip_points.push(panel_point(hip, *peak_offset, 1.0));
+    }
+    let near = |p: Vec3| hip_points.iter().any(|h| (*h - p).length() < 1e-6);
+
+    for slope in t.iter().filter(|x| x.mesh_id == "Slope") {
+        let FaceProfile::Polygon(pts) = &slope.face_profile else {
+            panic!("clipped slope must be a hexagon polygon");
+        };
+        for p in &pts[2..6] {
+            let world = panel_point(slope, p.x, p.y);
+            assert!(near(world), "ridge-Z jerkinhead leaves a hole at {world:?}");
+        }
+    }
+}
