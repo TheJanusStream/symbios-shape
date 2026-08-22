@@ -54,13 +54,6 @@ Roof   --> Roof(Gable, height=2.5, ridge=X) { Slope: Tiles | GableEnd: Wall }
 - **DoS-hardened** — bounded queue, depth, terminal, expression, and
   identifier limits
 
-## Installation
-
-```toml
-[dependencies]
-symbios-shape = "0.3"
-```
-
 ## Quick Start
 
 ```rust
@@ -290,16 +283,6 @@ Exceeding a limit returns a structured `ShapeError` rather than panicking.
 bare literals keep validity clamps; compound expressions re-validate at
 derivation. Guard conditions and `Pick` weights are treated as logic, not
 aesthetics, and pass through crossover unblended.
-
-## Migrating from 0.2
-
-Grammar text from 0.2 parses unchanged. API changes: op fields hold
-`Expr`/`RuleCall` (literals via `Expr::lit`, names via `"Name".into()`),
-`Split` uses `entries`, `Roof` takes a `RoofSpec` (`RoofConfig::from` bridges
-numeric configs), `WeightedVariant` → `RuleVariant`, and `Terminal` gained
-`label`. Derivations **reshuffle once**: per-shape seed streams change which
-variant a given seed picks (structure is unaffected). Non-finite argument
-values now report `ShapeError::ExprEval`.
 
 ## Architecture
 
