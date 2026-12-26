@@ -42,7 +42,7 @@ use rand_pcg::Pcg64;
 use serde::{Deserialize, Serialize};
 
 use crate::error::ShapeError;
-use crate::grammar::{identifier, space_or_comment};
+use crate::grammar::{after, identifier, plain_decimal, skip_blank, space_or_comment};
 use crate::scope::Vec3;
 
 /// Maximum number of AST nodes in a single expression (DoS hardening).
@@ -258,10 +258,48 @@ pub struct EvalCtx<'a> {
     pub rng: &'a mut Pcg64,
 }
 
+/// What a name in an expression stands for: rule parameters over globals.
+pub(crate) trait Names {
+    fn value(&self, name: &str) -> Option<f64>;
+}
+
+/// [`EvalCtx`] with its names looked up by whoever holds them, so that the
+/// interpreter need not copy a rule's parameter names for every shape.
+pub(crate) struct NamedCtx<'a> {
+    pub scope_size: Vec3,
+    pub split_i: f64,
+    pub split_n: f64,
+    pub depth: f64,
+    pub names: &'a dyn Names,
+    pub rng: &'a mut Pcg64,
+}
+
+/// The names of an [`EvalCtx`].
+struct Bound<'a>(&'a [(String, f64)], &'a HashMap<String, f64>);
+
+impl Names for Bound<'_> {
+    fn value(&self, name: &str) -> Option<f64> {
+        let param = self.0.iter().rev().find(|(n, _)| n == name);
+        param.map(|(_, v)| *v).or_else(|| self.1.get(name).copied())
+    }
+}
+
 impl Expr {
     /// Evaluates the expression. Any non-finite intermediate or final result
     /// is an error — scope math must stay finite.
     pub fn eval(&self, ctx: &mut EvalCtx<'_>) -> Result<f64, ShapeError> {
+        self.eval_named(&mut NamedCtx {
+            scope_size: ctx.scope_size,
+            split_i: ctx.split_i,
+            split_n: ctx.split_n,
+            depth: ctx.depth,
+            names: &Bound(ctx.params, ctx.globals),
+            rng: ctx.rng,
+        })
+    }
+
+    /// [`Self::eval`] in the interpreter's own context.
+    pub(crate) fn eval_named(&self, ctx: &mut NamedCtx<'_>) -> Result<f64, ShapeError> {
         let v = self.eval_inner(ctx)?;
         if !v.is_finite() {
             return Err(ShapeError::ExprEval(format!(
@@ -271,7 +309,7 @@ impl Expr {
         Ok(v)
     }
 
-    fn eval_inner(&self, ctx: &mut EvalCtx<'_>) -> Result<f64, ShapeError> {
+    fn eval_inner(&self, ctx: &mut NamedCtx<'_>) -> Result<f64, ShapeError> {
         Ok(match self {
             Expr::Lit(v) => *v,
             Expr::Var(var) => match var {
@@ -281,18 +319,13 @@ impl Expr {
                 Var::SplitI => ctx.split_i,
                 Var::SplitN => ctx.split_n,
                 Var::Depth => ctx.depth,
-                Var::Named(name) => {
-                    if let Some((_, v)) = ctx.params.iter().rev().find(|(n, _)| n == name) {
-                        *v
-                    } else if let Some(v) = ctx.globals.get(name) {
-                        *v
-                    } else {
-                        return Err(ShapeError::UnknownIdentifier(name.clone()));
-                    }
-                }
+                Var::Named(name) => match ctx.names.value(name) {
+                    Some(v) => v,
+                    None => return Err(ShapeError::UnknownIdentifier(name.clone())),
+                },
             },
             Expr::Unary(op, e) => {
-                let v = e.eval(ctx)?;
+                let v = e.eval_named(ctx)?;
                 match op {
                     UnaryOp::Neg => -v,
                     UnaryOp::Not => {
@@ -309,23 +342,23 @@ impl Expr {
                 // must not draw from the RNG) when the LHS already decides.
                 match op {
                     BinOp::And => {
-                        let l = a.eval(ctx)?;
+                        let l = a.eval_named(ctx)?;
                         if l == 0.0 {
                             return Ok(0.0);
                         }
-                        return Ok(if b.eval(ctx)? != 0.0 { 1.0 } else { 0.0 });
+                        return Ok(if b.eval_named(ctx)? != 0.0 { 1.0 } else { 0.0 });
                     }
                     BinOp::Or => {
-                        let l = a.eval(ctx)?;
+                        let l = a.eval_named(ctx)?;
                         if l != 0.0 {
                             return Ok(1.0);
                         }
-                        return Ok(if b.eval(ctx)? != 0.0 { 1.0 } else { 0.0 });
+                        return Ok(if b.eval_named(ctx)? != 0.0 { 1.0 } else { 0.0 });
                     }
                     _ => {}
                 }
-                let l = a.eval(ctx)?;
-                let r = b.eval(ctx)?;
+                let l = a.eval_named(ctx)?;
+                let r = b.eval_named(ctx)?;
                 let bool_to_f = |b: bool| if b { 1.0 } else { 0.0 };
                 match op {
                     BinOp::Add => l + r,
@@ -358,8 +391,8 @@ impl Expr {
                         // Arity fixed at parse time: 0, 1, or 2 args.
                         let (lo, hi) = match args.len() {
                             0 => (0.0, 1.0),
-                            1 => (0.0, args[0].eval(ctx)?),
-                            _ => (args[0].eval(ctx)?, args[1].eval(ctx)?),
+                            1 => (0.0, args[0].eval_named(ctx)?),
+                            _ => (args[0].eval_named(ctx)?, args[1].eval_named(ctx)?),
                         };
                         if lo > hi {
                             return Err(ShapeError::ExprEval(format!(
@@ -372,12 +405,12 @@ impl Expr {
                             ctx.rng.random::<f64>() * (hi - lo) + lo
                         }
                     }
-                    Func::Floor => args[0].eval(ctx)?.floor(),
-                    Func::Ceil => args[0].eval(ctx)?.ceil(),
-                    Func::Rint => args[0].eval(ctx)?.round_ties_even(),
-                    Func::Abs => args[0].eval(ctx)?.abs(),
+                    Func::Floor => args[0].eval_named(ctx)?.floor(),
+                    Func::Ceil => args[0].eval_named(ctx)?.ceil(),
+                    Func::Rint => args[0].eval_named(ctx)?.round_ties_even(),
+                    Func::Abs => args[0].eval_named(ctx)?.abs(),
                     Func::Sqrt => {
-                        let v = args[0].eval(ctx)?;
+                        let v = args[0].eval_named(ctx)?;
                         if v < 0.0 {
                             return Err(ShapeError::ExprEval(format!(
                                 "sqrt of negative value {v}: {self}"
@@ -385,11 +418,11 @@ impl Expr {
                         }
                         v.sqrt()
                     }
-                    Func::Pow => args[0].eval(ctx)?.powf(args[1].eval(ctx)?),
+                    Func::Pow => args[0].eval_named(ctx)?.powf(args[1].eval_named(ctx)?),
                     Func::Clamp => {
-                        let v = args[0].eval(ctx)?;
-                        let lo = args[1].eval(ctx)?;
-                        let hi = args[2].eval(ctx)?;
+                        let v = args[0].eval_named(ctx)?;
+                        let lo = args[1].eval_named(ctx)?;
+                        let hi = args[2].eval_named(ctx)?;
                         if lo > hi {
                             return Err(ShapeError::ExprEval(format!(
                                 "clamp bounds are inverted ({lo} > {hi}): {self}"
@@ -397,8 +430,8 @@ impl Expr {
                         }
                         v.clamp(lo, hi)
                     }
-                    Func::Min => args[0].eval(ctx)?.min(args[1].eval(ctx)?),
-                    Func::Max => args[0].eval(ctx)?.max(args[1].eval(ctx)?),
+                    Func::Min => args[0].eval_named(ctx)?.min(args[1].eval_named(ctx)?),
+                    Func::Max => args[0].eval_named(ctx)?.max(args[1].eval_named(ctx)?),
                 }
             }
         })
@@ -487,12 +520,24 @@ where
     nom::sequence::delimited(space_or_comment, inner, space_or_comment)
 }
 
+/// The first byte past the blanks and comments `input` begins with. An
+/// expression is nearly always one number: this byte tells every level of the
+/// grammar below that no operator of its own follows.
+#[inline]
+fn next_byte(input: &str) -> u8 {
+    // No operator is a zero byte.
+    skip_blank(input).bytes().next().unwrap_or(0)
+}
+
 /// A float literal that does NOT consume a leading sign — unary minus is
 /// handled at the `una` level so `Scale(3 - 2, 1, 1)` parses as a binary
 /// subtraction instead of two adjacent literals.
 fn unsigned_double(input: &str) -> IResult<&str, f64> {
     if input.starts_with('-') || input.starts_with('+') {
         return Err(nom::Err::Error(Error::new(input, ErrorKind::Digit)));
+    }
+    if let Some(read) = plain_decimal(input) {
+        return Ok(read);
     }
     verify(double, |x: &f64| x.is_finite()).parse(input)
 }
@@ -508,13 +553,16 @@ fn depth_guard(input: &str, depth: usize) -> Result<(), nom::Err<Error<&str>>> {
 fn parse_atom(input: &str, depth: usize) -> IResult<&str, Expr> {
     depth_guard(input, depth)?;
     // Parenthesised sub-expression.
-    if let Ok((rest, _)) = ews(c_char::<_, Error<&str>>('(')).parse(input) {
+    if let Some(rest) = after(input, b'(') {
         let (rest, e) = parse_or(rest, depth + 1)?;
         let (rest, _) = ews(c_char(')')).parse(rest)?;
         return Ok((rest, e));
     }
     // Number literal (sign handled by `parse_unary`).
-    if let Ok((rest, v)) = ews(unsigned_double).parse(input) {
+    let first = next_byte(input);
+    if (first.is_ascii_digit() || first == b'.')
+        && let Ok((rest, v)) = ews(unsigned_double).parse(input)
+    {
         return Ok((rest, Expr::Lit(v)));
     }
     // `scope.x` / `split.i` / `depth` / call / named binding.
@@ -537,11 +585,11 @@ fn parse_atom(input: &str, depth: usize) -> IResult<&str, Expr> {
         _ => {
             // Function call when a builtin name is followed by `(`.
             if let Some((func, min_ar, max_ar)) = Func::by_name(name)
-                && let Ok((mut rem, _)) = ews(c_char::<_, Error<&str>>('(')).parse(rest)
+                && let Some(mut rem) = after(rest, b'(')
             {
                 let mut args = Vec::new();
-                if let Ok((after, _)) = ews(c_char::<_, Error<&str>>(')')).parse(rem) {
-                    rem = after;
+                if let Some(closed) = after(rem, b')') {
+                    rem = closed;
                 } else {
                     loop {
                         let (after_arg, arg) = parse_or(rem, depth + 1)?;
@@ -552,9 +600,8 @@ fn parse_atom(input: &str, depth: usize) -> IResult<&str, Expr> {
                                 ErrorKind::TooLarge,
                             )));
                         }
-                        if let Ok((after, _)) = ews(c_char::<_, Error<&str>>(',')).parse(after_arg)
-                        {
-                            rem = after;
+                        if let Some(next) = after(after_arg, b',') {
+                            rem = next;
                             continue;
                         }
                         let (after, _) = ews(c_char(')')).parse(after_arg)?;
@@ -574,7 +621,7 @@ fn parse_atom(input: &str, depth: usize) -> IResult<&str, Expr> {
 
 fn parse_unary(input: &str, depth: usize) -> IResult<&str, Expr> {
     depth_guard(input, depth)?;
-    if let Ok((rest, _)) = ews(c_char::<_, Error<&str>>('-')).parse(input) {
+    if let Some(rest) = after(input, b'-') {
         let (rest, e) = parse_unary(rest, depth + 1)?;
         // Constant-fold negated literals so `-0.2` IS a literal — parse-time
         // range checks (`as_lit`) and genetics mutation see the signed value.
@@ -583,7 +630,7 @@ fn parse_unary(input: &str, depth: usize) -> IResult<&str, Expr> {
         }
         return Ok((rest, Expr::Unary(UnaryOp::Neg, Box::new(e))));
     }
-    if let Ok((rest, _)) = ews(c_char::<_, Error<&str>>('!')).parse(input) {
+    if let Some(rest) = after(input, b'!') {
         // `!=` must not be half-eaten as unary-not on the RHS of nothing:
         // at this position an operator cannot start, so a following `=` is
         // simply a parse error downstream — no special case needed.
@@ -596,9 +643,9 @@ fn parse_unary(input: &str, depth: usize) -> IResult<&str, Expr> {
 fn parse_mul(input: &str, depth: usize) -> IResult<&str, Expr> {
     let (mut rest, mut acc) = parse_unary(input, depth)?;
     loop {
-        let op = if let Ok((r, _)) = ews(c_char::<_, Error<&str>>('*')).parse(rest) {
+        let op = if let Some(r) = after(rest, b'*') {
             (r, BinOp::Mul)
-        } else if let Ok((r, _)) = ews(c_char::<_, Error<&str>>('/')).parse(rest) {
+        } else if let Some(r) = after(rest, b'/') {
             // Guard: `//` and `/*` are comments, not division. space_or_comment
             // inside `ews` already consumed well-formed comments, so a raw `/`
             // followed by `/` or `*` here is a malformed comment — stop.
@@ -606,7 +653,7 @@ fn parse_mul(input: &str, depth: usize) -> IResult<&str, Expr> {
                 break;
             }
             (r, BinOp::Div)
-        } else if let Ok((r, _)) = ews(c_char::<_, Error<&str>>('%')).parse(rest) {
+        } else if let Some(r) = after(rest, b'%') {
             (r, BinOp::Rem)
         } else {
             break;
@@ -621,9 +668,9 @@ fn parse_mul(input: &str, depth: usize) -> IResult<&str, Expr> {
 fn parse_add(input: &str, depth: usize) -> IResult<&str, Expr> {
     let (mut rest, mut acc) = parse_mul(input, depth)?;
     loop {
-        let op = if let Ok((r, _)) = ews(c_char::<_, Error<&str>>('+')).parse(rest) {
+        let op = if let Some(r) = after(rest, b'+') {
             (r, BinOp::Add)
-        } else if let Ok((r, _)) = ews(c_char::<_, Error<&str>>('-')).parse(rest) {
+        } else if let Some(r) = after(rest, b'-') {
             // `-->` is the rule arrow; never treat it as subtraction. This
             // matters once guards parse expressions directly after a rule head.
             if r.starts_with('-') || r.starts_with('>') {
@@ -642,6 +689,9 @@ fn parse_add(input: &str, depth: usize) -> IResult<&str, Expr> {
 
 fn parse_cmp(input: &str, depth: usize) -> IResult<&str, Expr> {
     let (rest, lhs) = parse_add(input, depth)?;
+    if !matches!(next_byte(rest), b'=' | b'!' | b'<' | b'>') {
+        return Ok((rest, lhs));
+    }
     // Single optional comparison — non-associative by design.
     for (sym, op) in [
         ("==", BinOp::Eq),
@@ -661,7 +711,9 @@ fn parse_cmp(input: &str, depth: usize) -> IResult<&str, Expr> {
 
 fn parse_and(input: &str, depth: usize) -> IResult<&str, Expr> {
     let (mut rest, mut acc) = parse_cmp(input, depth)?;
-    while let Ok((r, _)) = ews(tag::<_, _, Error<&str>>("&&")).parse(rest) {
+    while next_byte(rest) == b'&'
+        && let Ok((r, _)) = ews(tag::<_, _, Error<&str>>("&&")).parse(rest)
+    {
         let (r2, rhs) = parse_cmp(r, depth + 1)?;
         acc = Expr::Binary(BinOp::And, Box::new(acc), Box::new(rhs));
         rest = r2;
@@ -669,9 +721,34 @@ fn parse_and(input: &str, depth: usize) -> IResult<&str, Expr> {
     Ok((rest, acc))
 }
 
+/// A plain number, signed or not, with no operator after it: nearly every
+/// expression in a grammar is one. `None` leaves `input` to the levels below,
+/// which read the same from it.
+fn lone_literal(input: &str, depth: usize) -> Option<(&str, Expr)> {
+    // The sign is a level of its own, so the last one is left to its guard.
+    if depth >= MAX_EXPR_DEPTH {
+        return None;
+    }
+    let (minus, digits) = match after(input, b'-') {
+        Some(rest) => (true, rest),
+        None => (false, skip_blank(input)),
+    };
+    let (rest, v) = plain_decimal(digits)?;
+    let rest = skip_blank(rest);
+    match rest.as_bytes().first() {
+        Some(b'*' | b'/' | b'%' | b'+' | b'-' | b'=' | b'!' | b'<' | b'>' | b'&' | b'|') => None,
+        _ => Some((rest, Expr::Lit(if minus { -v } else { v }))),
+    }
+}
+
 fn parse_or(input: &str, depth: usize) -> IResult<&str, Expr> {
+    if let Some(read) = lone_literal(input, depth) {
+        return Ok(read);
+    }
     let (mut rest, mut acc) = parse_and(input, depth)?;
-    while let Ok((r, _)) = ews(tag::<_, _, Error<&str>>("||")).parse(rest) {
+    while next_byte(rest) == b'|'
+        && let Ok((r, _)) = ews(tag::<_, _, Error<&str>>("||")).parse(rest)
+    {
         let (r2, rhs) = parse_and(r, depth + 1)?;
         acc = Expr::Binary(BinOp::Or, Box::new(acc), Box::new(rhs));
         rest = r2;

@@ -14,7 +14,7 @@ use rand_pcg::Pcg64;
 use serde::{Deserialize, Serialize};
 
 use crate::error::ShapeError;
-use crate::expr::{EvalCtx, Expr};
+use crate::expr::{Expr, NamedCtx, Names};
 use crate::model::{FaceProfile, Material, ShapeModel, Terminal, taper_to_profile};
 use crate::ops::{
     AttachCase, AttachSelector, Axis, CarveSelector, CompTarget, FaceSelector, OffsetCase,
@@ -42,9 +42,11 @@ pub use crate::ops::{RuleVariant, VariantSelector};
 
 // ── Work queue item ───────────────────────────────────────────────────────────
 
-struct WorkItem {
+/// Its names are borrowed from the grammar: most shapes only pass them on, and
+/// a terminal copies what it keeps.
+struct WorkItem<'a> {
     scope: Scope,
-    rule: String,
+    rule: &'a str,
     /// Call-argument values, evaluated in the *calling* shape's context at
     /// push time. Bound to the callee's declared parameter names when the
     /// item is popped (see [`RuleDef::params`]).
@@ -58,7 +60,7 @@ struct WorkItem {
     /// when computing the terminal's `face_profile`.
     face_profile_override: Option<FaceProfile>,
     /// Material set by `Mat("...")` ops; propagates to child scopes.
-    material: Option<Material>,
+    material: Option<&'a Material>,
     /// Zero-based index of this shape within the most recent `Split` /
     /// `Repeat` on its derivation path (`split.i` in expressions). Children
     /// of non-split branching ops inherit the parent's value — CityEngine's
@@ -69,7 +71,25 @@ struct WorkItem {
     /// Per-shape RNG seed state (see the module's per-shape streams notes).
     rng_state: u64,
     /// Occlusion label stamped by `Label("...")`; propagates like `material`.
-    label: Option<String>,
+    label: Option<&'a str>,
+}
+
+/// The names a rule body's expressions may use: the rule's parameters, each
+/// with the value the call gave it, over the grammar's globals.
+#[derive(Clone, Copy)]
+struct Scoped<'a> {
+    params: &'a [String],
+    args: &'a [f64],
+    globals: &'a HashMap<String, f64>,
+}
+
+impl Names for Scoped<'_> {
+    fn value(&self, name: &str) -> Option<f64> {
+        // The last of two parameters of one name wins, as in `EvalCtx`.
+        let at = self.params.iter().rposition(|param| param == name);
+        at.map(|at| self.args[at])
+            .or_else(|| self.globals.get(name).copied())
+    }
 }
 
 /// Evaluates one argument expression against the current shape's context.
@@ -80,20 +100,18 @@ fn eval_expr(
     split_i: usize,
     split_n: usize,
     depth: usize,
-    params: &[(String, f64)],
-    globals: &HashMap<String, f64>,
+    names: &Scoped<'_>,
     rng: &mut Pcg64,
 ) -> Result<f64, ShapeError> {
-    let mut ctx = EvalCtx {
+    let mut ctx = NamedCtx {
         scope_size: scope.size,
         split_i: split_i as f64,
         split_n: split_n as f64,
         depth: depth as f64,
-        params,
-        globals,
+        names,
         rng,
     };
-    e.eval(&mut ctx)
+    e.eval_named(&mut ctx)
 }
 
 // ── Per-shape RNG streams ─────────────────────────────────────────────────────
@@ -362,17 +380,17 @@ fn find_offset_rule(
 
 /// A roof case whose call arguments were evaluated in the parent shape's
 /// context before roof construction (apply_roof has no evaluation context).
-pub(crate) struct ResolvedRoofCase {
+pub(crate) struct ResolvedRoofCase<'a> {
     selector: RoofFaceSelector,
-    name: String,
+    name: &'a str,
     args: Vec<f64>,
 }
 
 /// Rule look-up for `Roof` cases (argument values pre-evaluated).
-fn find_roof_rule(
+fn find_roof_rule<'c, 'a>(
     selector: RoofFaceSelector,
-    cases: &[ResolvedRoofCase],
-) -> Option<&ResolvedRoofCase> {
+    cases: &'c [ResolvedRoofCase<'a>],
+) -> Option<&'c ResolvedRoofCase<'a>> {
     cases
         .iter()
         .find(|c| c.selector == selector)
@@ -541,20 +559,20 @@ fn slope_to_wall_rot(slope_rot: Quat) -> Option<Quat> {
 /// the `Comp(Faces)` convention. The `face_profile_override` field on each
 /// child `WorkItem` carries the exact 2D cross-section shape.
 #[allow(clippy::too_many_arguments)]
-fn apply_roof(
+fn apply_roof<'a>(
     config: &RoofConfig,
-    cases: &[ResolvedRoofCase],
+    cases: &[ResolvedRoofCase<'a>],
     scope: &Scope,
     depth: usize,
-    material: &Option<Material>,
-    queue: &mut VecDeque<WorkItem>,
+    material: Option<&'a Material>,
+    queue: &mut VecDeque<WorkItem<'a>>,
     model: &mut ShapeModel,
     max_terminals: usize,
     split_i: usize,
     split_n: usize,
     rng_state: u64,
     ridge_axis: Option<Axis>,
-    label: &Option<String>,
+    label: Option<&'a str>,
 ) -> Result<(), ShapeError> {
     if !config.pitch.is_finite() || config.pitch <= 0.0 || config.pitch >= 90.0 {
         return Err(ShapeError::InvalidRoofAngle(config.pitch));
@@ -1680,16 +1698,16 @@ fn apply_roof(
         }
         queue.push_back(WorkItem {
             scope: face_scope,
-            rule: rule.name.clone(),
+            rule: rule.name,
             args: rule.args.clone(),
             depth: depth + 1,
             taper: 0.0,
             face_profile_override: Some(profile),
-            material: material.clone(),
+            material,
             split_i,
             split_n,
             rng_state: fork_state(rng_state, child_ordinal),
-            label: label.clone(),
+            label,
         });
         child_ordinal += 1;
     }
@@ -1711,8 +1729,7 @@ fn select_variant<'a>(
     split_i: usize,
     split_n: usize,
     depth: usize,
-    params: &[(String, f64)],
-    globals: &HashMap<String, f64>,
+    names: &Scoped<'_>,
     rng: &mut Pcg64,
 ) -> Result<&'a [ShapeOp], ShapeError> {
     if variants.is_empty() {
@@ -1725,8 +1742,7 @@ fn select_variant<'a>(
         for v in variants {
             match &v.selector {
                 VariantSelector::When(cond) => {
-                    let hit =
-                        eval_expr(cond, scope, split_i, split_n, depth, params, globals, rng)?;
+                    let hit = eval_expr(cond, scope, split_i, split_n, depth, names, rng)?;
                     if hit != 0.0 {
                         return Ok(&v.ops);
                     }
@@ -2111,12 +2127,13 @@ impl Interpreter {
         root_scope.validate()?;
 
         let mut model = ShapeModel::new();
-        let mut queue: VecDeque<WorkItem> = VecDeque::new();
         let globals = self.effective_globals();
+        let root_rule = root_rule.into();
+        let mut queue: VecDeque<WorkItem<'_>> = VecDeque::new();
 
         queue.push_back(WorkItem {
             scope: root_scope,
-            rule: root_rule.into(),
+            rule: &root_rule,
             args: Vec::new(),
             depth: 0,
             taper: 0.0,
@@ -2146,7 +2163,7 @@ impl Interpreter {
             // One stream per shape: variant choice and every rand() draw in
             // this rule body pull from it in body order.
             let mut item_rng = Pcg64::seed_from_u64(item.rng_state);
-            let def = match self.rules.get(&item.rule) {
+            let def = match self.rules.get(item.rule) {
                 Some(def) => def,
                 None => {
                     // Unknown rule → implicit I(rule_name) terminal.
@@ -2156,9 +2173,13 @@ impl Interpreter {
                     let profile = item
                         .face_profile_override
                         .unwrap_or_else(|| taper_to_profile(item.taper));
-                    let mut terminal =
-                        Terminal::new_profiled(item.scope, &item.rule, profile, item.material);
-                    terminal.label = item.label;
+                    let mut terminal = Terminal::new_profiled(
+                        item.scope,
+                        item.rule,
+                        profile,
+                        item.material.cloned(),
+                    );
+                    terminal.label = item.label.map(str::to_string);
                     model.push(terminal);
                     continue;
                 }
@@ -2173,12 +2194,11 @@ impl Interpreter {
                     item.args.len()
                 )));
             }
-            let params: Vec<(String, f64)> = def
-                .params
-                .iter()
-                .cloned()
-                .zip(item.args.iter().copied())
-                .collect();
+            let names = Scoped {
+                params: &def.params,
+                args: &item.args,
+                globals: &globals,
+            };
 
             let ops = select_variant(
                 &def.variants,
@@ -2186,8 +2206,7 @@ impl Interpreter {
                 item.split_i,
                 item.split_n,
                 item.depth,
-                &params,
-                &globals,
+                &names,
                 &mut item_rng,
             )?;
 
@@ -2196,14 +2215,13 @@ impl Interpreter {
                 item.taper,
                 item.face_profile_override,
                 item.material,
-                item.label.clone(),
+                item.label,
                 ops,
                 item.depth,
-                &params,
+                &names,
                 item.split_i,
                 item.split_n,
                 item.rng_state,
-                &globals,
                 &mut item_rng,
                 &mut queue,
                 &mut model,
@@ -2222,22 +2240,21 @@ impl Interpreter {
     // The child-ordinal counter's final increment before an arm returns is
     // intentionally unread (see the fork! macro).
     #[allow(unused_assignments)]
-    fn apply_ops(
+    fn apply_ops<'a>(
         &self,
         initial_scope: Scope,
         initial_taper: f64,
         initial_face_profile: Option<FaceProfile>,
-        initial_material: Option<Material>,
-        initial_label: Option<String>,
-        ops: &[ShapeOp],
+        initial_material: Option<&'a Material>,
+        initial_label: Option<&'a str>,
+        ops: &'a [ShapeOp],
         depth: usize,
-        params: &[(String, f64)],
+        names: &Scoped<'_>,
         split_i: usize,
         split_n: usize,
         rng_state: u64,
-        globals: &HashMap<String, f64>,
         rng: &mut Pcg64,
-        queue: &mut VecDeque<WorkItem>,
+        queue: &mut VecDeque<WorkItem<'a>>,
         model: &mut ShapeModel,
     ) -> Result<(), ShapeError> {
         let mut scope = initial_scope;
@@ -2253,7 +2270,7 @@ impl Interpreter {
         // at each use site while both are also mutated between uses.
         macro_rules! ev {
             ($e:expr) => {
-                eval_expr($e, &scope, split_i, split_n, depth, params, globals, rng)?
+                eval_expr($e, &scope, split_i, split_n, depth, names, rng)?
             };
         }
         // Sequential child seed states: at most one branching op runs per
@@ -2339,11 +2356,11 @@ impl Interpreter {
                 }
 
                 ShapeOp::Mat(mat) => {
-                    material = Some(mat.clone());
+                    material = Some(mat);
                 }
 
                 ShapeOp::Label(name) => {
-                    label = Some(name.clone());
+                    label = Some(name);
                 }
 
                 ShapeOp::Size([x, y, z]) => {
@@ -2421,16 +2438,16 @@ impl Interpreter {
                         let args = ev_args!(&case.rule);
                         queue.push_back(WorkItem {
                             scope: child,
-                            rule: case.rule.name.clone(),
+                            rule: &case.rule.name,
                             args,
                             depth: depth + 1,
                             taper: 0.0,
                             face_profile_override: None,
-                            material: material.clone(),
+                            material,
                             split_i,
                             split_n,
                             rng_state: fork!(),
-                            label: label.clone(),
+                            label,
                         });
                     }
                     return Ok(());
@@ -2485,16 +2502,16 @@ impl Interpreter {
                         let args = ev_args!(&case.rule);
                         queue.push_back(WorkItem {
                             scope: child,
-                            rule: case.rule.name.clone(),
+                            rule: &case.rule.name,
                             args,
                             depth: depth + 1,
                             taper: 0.0,
                             face_profile_override: None,
-                            material: material.clone(),
+                            material,
                             split_i,
                             split_n,
                             rng_state: fork!(),
-                            label: label.clone(),
+                            label,
                         });
                     }
                     return Ok(());
@@ -2535,16 +2552,16 @@ impl Interpreter {
                         let args = ev_args!(rule);
                         queue.push_back(WorkItem {
                             scope,
-                            rule: rule.name.clone(),
+                            rule: &rule.name,
                             args,
                             depth: depth + 1,
                             taper,
                             face_profile_override: face_profile.take(),
-                            material: material.clone(),
+                            material,
                             split_i,
                             split_n,
                             rng_state: fork!(),
-                            label: label.clone(),
+                            label,
                         });
                     }
                     return Ok(());
@@ -2562,16 +2579,16 @@ impl Interpreter {
                         let args = ev_args!(rule);
                         queue.push_back(WorkItem {
                             scope,
-                            rule: rule.name.clone(),
+                            rule: &rule.name,
                             args,
                             depth: depth + 1,
                             taper,
                             face_profile_override: face_profile.take(),
-                            material: material.clone(),
+                            material,
                             split_i,
                             split_n,
                             rng_state: fork!(),
-                            label: label.clone(),
+                            label,
                         });
                     }
                     return Ok(());
@@ -2590,16 +2607,16 @@ impl Interpreter {
                         let args = ev_args!(rule);
                         queue.push_back(WorkItem {
                             scope,
-                            rule: rule.name.clone(),
+                            rule: &rule.name,
                             args,
                             depth: depth + 1,
                             taper,
                             face_profile_override: face_profile.take(),
-                            material: material.clone(),
+                            material,
                             split_i,
                             split_n,
                             rng_state: fork!(),
-                            label: label.clone(),
+                            label,
                         });
                     }
                     return Ok(());
@@ -2618,16 +2635,16 @@ impl Interpreter {
                         let args = ev_args!(rule);
                         queue.push_back(WorkItem {
                             scope,
-                            rule: rule.name.clone(),
+                            rule: &rule.name,
                             args,
                             depth: depth + 1,
                             taper,
                             face_profile_override: face_profile.take(),
-                            material: material.clone(),
+                            material,
                             split_i,
                             split_n,
                             rng_state: fork!(),
-                            label: label.clone(),
+                            label,
                         });
                     }
                     return Ok(());
@@ -2665,16 +2682,16 @@ impl Interpreter {
                     let args = ev_args!(chosen);
                     queue.push_back(WorkItem {
                         scope,
-                        rule: chosen.name.clone(),
+                        rule: &chosen.name,
                         args,
                         depth: depth + 1,
                         taper,
                         face_profile_override: face_profile.take(),
-                        material: material.clone(),
+                        material,
                         split_i,
                         split_n,
                         rng_state: fork!(),
-                        label: label.clone(),
+                        label,
                     });
                     return Ok(());
                 }
@@ -2708,16 +2725,16 @@ impl Interpreter {
                         let args = ev_args!(rule);
                         queue.push_back(WorkItem {
                             scope: child,
-                            rule: rule.name.clone(),
+                            rule: &rule.name,
                             args,
                             depth: depth + 1,
                             taper: 0.0,
                             face_profile_override: None,
-                            material: material.clone(),
+                            material,
                             split_i: i,
                             split_n: n,
                             rng_state: fork!(),
-                            label: label.clone(),
+                            label,
                         });
                     }
                     return Ok(());
@@ -2795,16 +2812,16 @@ impl Interpreter {
                         let args = ev_args!(rule);
                         queue.push_back(WorkItem {
                             scope: child_scope,
-                            rule: rule.name.clone(),
+                            rule: &rule.name,
                             args,
                             depth: depth + 1,
                             taper: 0.0,
                             face_profile_override: None,
-                            material: material.clone(),
+                            material,
                             split_i,
                             split_n,
                             rng_state: fork!(),
-                            label: label.clone(),
+                            label,
                         });
                     }
                     if let Some(rule) = find_offset_rule(OffsetSelector::Border, cases) {
@@ -2831,16 +2848,16 @@ impl Interpreter {
                             let args = ev_args!(rule);
                             queue.push_back(WorkItem {
                                 scope: child_scope,
-                                rule: rule.name.clone(),
+                                rule: &rule.name,
                                 args,
                                 depth: depth + 1,
                                 taper: 0.0,
                                 face_profile_override: None,
-                                material: material.clone(),
+                                material,
                                 split_i,
                                 split_n,
                                 rng_state: fork!(),
-                                label: label.clone(),
+                                label,
                             });
                         }
                     }
@@ -2892,7 +2909,7 @@ impl Interpreter {
                             let args = ev_args!(&c.rule);
                             rcs.push(ResolvedRoofCase {
                                 selector: c.selector,
-                                name: c.rule.name.clone(),
+                                name: &c.rule.name,
                                 args,
                             });
                         }
@@ -2903,7 +2920,7 @@ impl Interpreter {
                         &resolved_cases,
                         &scope,
                         depth,
-                        &material,
+                        material,
                         queue,
                         model,
                         self.max_terminals,
@@ -2911,7 +2928,7 @@ impl Interpreter {
                         split_n,
                         rng_state,
                         spec.ridge_axis,
-                        &label,
+                        label,
                     )?;
                     return Ok(());
                 }
@@ -2941,16 +2958,16 @@ impl Interpreter {
                         let args = ev_args!(rule);
                         queue.push_back(WorkItem {
                             scope: attach_scope,
-                            rule: rule.name.clone(),
+                            rule: &rule.name,
                             args,
                             depth: depth + 1,
                             taper: 0.0,
                             face_profile_override: None,
-                            material: material.clone(),
+                            material,
                             split_i,
                             split_n,
                             rng_state: fork!(),
-                            label: label.clone(),
+                            label,
                         });
                     }
                     return Ok(());
@@ -2983,13 +3000,13 @@ impl Interpreter {
                         // Pass 1: resolve every size; compute outside fixed
                         // sum, outside float weight, and the group's nominal
                         // copy width (floats inside count at their weight).
-                        let mut resolved_entries: Vec<(usize, Vec<ResolvedSize>)> =
-                            Vec::with_capacity(entries.len());
+                        // One list for all, an entry's sizes after the last's.
+                        let mut sizes: Vec<ResolvedSize> = Vec::with_capacity(entries.len());
                         let mut outside_fixed = 0.0_f64;
                         let mut outside_float_w = 0.0_f64;
                         let mut group_nominal = 0.0_f64;
                         let mut group_len = 0usize;
-                        for (ei, entry) in entries.iter().enumerate() {
+                        for entry in entries {
                             match entry {
                                 SplitEntry::Slot(slot) => {
                                     let r = resolve_size!(slot);
@@ -2998,10 +3015,9 @@ impl Interpreter {
                                         ResolvedSize::Relative(t) => outside_fixed += t * total,
                                         ResolvedSize::Floating(w) => outside_float_w += w,
                                     }
-                                    resolved_entries.push((ei, vec![r]));
+                                    sizes.push(r);
                                 }
                                 SplitEntry::Group(slots) => {
-                                    let mut rs = Vec::with_capacity(slots.len());
                                     for slot in slots {
                                         let r = resolve_size!(slot);
                                         group_nominal += match r {
@@ -3009,10 +3025,9 @@ impl Interpreter {
                                             ResolvedSize::Relative(t) => t * total,
                                             ResolvedSize::Floating(w) => w,
                                         };
-                                        rs.push(r);
+                                        sizes.push(r);
                                     }
                                     group_len = slots.len();
-                                    resolved_entries.push((ei, rs));
                                 }
                             }
                         }
@@ -3052,8 +3067,16 @@ impl Interpreter {
                         } else {
                             1.0
                         };
-                        for (ei, rs) in &resolved_entries {
-                            match &entries[*ei] {
+                        flat.reserve_exact(singles + k * group_len);
+                        let mut left = sizes.as_slice();
+                        for entry in entries {
+                            let of_this = match entry {
+                                SplitEntry::Slot(_) => 1,
+                                SplitEntry::Group(slots) => slots.len(),
+                            };
+                            let (rs, after) = left.split_at(of_this);
+                            left = after;
+                            match entry {
                                 SplitEntry::Slot(slot) => {
                                     let r = match rs[0] {
                                         ResolvedSize::Floating(w) => {
@@ -3115,16 +3138,16 @@ impl Interpreter {
                         let args = ev_args!(&slot.rule);
                         queue.push_back(WorkItem {
                             scope: child,
-                            rule: slot.rule.name.clone(),
+                            rule: &slot.rule.name,
                             args,
                             depth: depth + 1,
                             taper: 0.0,
                             face_profile_override: None,
-                            material: material.clone(),
+                            material,
                             split_i: i,
                             split_n: child_n,
                             rng_state: fork!(),
-                            label: label.clone(),
+                            label,
                         });
                         offset += size;
                     }
@@ -3169,16 +3192,16 @@ impl Interpreter {
                         let args = ev_args!(&slot.rule);
                         queue.push_back(WorkItem {
                             scope: child,
-                            rule: slot.rule.name.clone(),
+                            rule: &slot.rule.name,
                             args,
                             depth: depth + 1,
                             taper: 0.0,
                             face_profile_override: None,
-                            material: material.clone(),
+                            material,
                             split_i: i,
                             split_n: child_n,
                             rng_state: fork!(),
-                            label: label.clone(),
+                            label,
                         });
                         offset += size;
                     }
@@ -3204,16 +3227,16 @@ impl Interpreter {
                             let args = ev_args!(&cand.rule);
                             queue.push_back(WorkItem {
                                 scope,
-                                rule: cand.rule.name.clone(),
+                                rule: &cand.rule.name,
                                 args,
                                 depth: depth + 1,
                                 taper,
                                 face_profile_override: face_profile.take(),
-                                material: material.clone(),
+                                material,
                                 split_i,
                                 split_n,
                                 rng_state: fork!(),
-                                label: label.clone(),
+                                label,
                             });
                             return Ok(());
                         }
@@ -3298,16 +3321,16 @@ impl Interpreter {
                             let args = ev_args!(rule);
                             queue.push_back(WorkItem {
                                 scope: child,
-                                rule: rule.name.clone(),
+                                rule: &rule.name,
                                 args,
                                 depth: depth + 1,
                                 taper: 0.0,
                                 face_profile_override: None,
-                                material: material.clone(),
+                                material,
                                 split_i: i,
                                 split_n: child_n,
                                 rng_state: fork!(),
-                                label: label.clone(),
+                                label,
                             });
                             offset += actual;
                         }
@@ -3341,16 +3364,16 @@ impl Interpreter {
                         let args = ev_args!(rule);
                         queue.push_back(WorkItem {
                             scope: child,
-                            rule: rule.name.clone(),
+                            rule: &rule.name,
                             args,
                             depth: depth + 1,
                             taper: 0.0,
                             face_profile_override: None,
-                            material: material.clone(),
+                            material,
                             split_i,
                             split_n,
                             rng_state: fork!(),
-                            label: label.clone(),
+                            label,
                         });
                     }
                     return Ok(());
@@ -3373,16 +3396,16 @@ impl Interpreter {
                         let args = ev_args!(&rule);
                         queue.push_back(WorkItem {
                             scope: face_scope,
-                            rule: rule.name.clone(),
+                            rule: &rule.name,
                             args,
                             depth: depth + 1,
                             taper: 0.0,
                             face_profile_override: None,
-                            material: material.clone(),
+                            material,
                             split_i,
                             split_n,
                             rng_state: fork!(),
-                            label: label.clone(),
+                            label,
                         });
                     }
                     return Ok(());
@@ -3396,8 +3419,9 @@ impl Interpreter {
                     let profile = face_profile
                         .take()
                         .unwrap_or_else(|| taper_to_profile(taper));
-                    let mut terminal = Terminal::new_profiled(scope, mesh_id, profile, material);
-                    terminal.label = label;
+                    let mut terminal =
+                        Terminal::new_profiled(scope, mesh_id, profile, material.cloned());
+                    terminal.label = label.map(str::to_string);
                     model.push(terminal);
                     return Ok(());
                 }
@@ -3407,7 +3431,7 @@ impl Interpreter {
                     let args = ev_args!(call);
                     queue.push_back(WorkItem {
                         scope,
-                        rule: call.name.clone(),
+                        rule: &call.name,
                         args,
                         depth: depth + 1,
                         taper,
@@ -3416,7 +3440,7 @@ impl Interpreter {
                         split_i,
                         split_n,
                         rng_state: fork!(),
-                        label: label.clone(),
+                        label,
                     });
                     return Ok(());
                 }
