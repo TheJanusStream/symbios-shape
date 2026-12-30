@@ -157,6 +157,25 @@ fn split_index_vars_differentiate_first_and_last_bays() {
 }
 
 #[test]
+fn a_call_s_arguments_read_the_caller_s_position() {
+    // Every tile is handed Row's position, the last of three, and none its own:
+    // saved grammars are drawn by this, so it is written down (#42).
+    let interp = interp_from(&[
+        r#"Lot --> Extrude(2) Split(Y) { ~1: NIL | ~1: NIL | ~1: Row }"#,
+        r#"Row --> Repeat(X, 2) { Bay(split.i) }"#,
+        r#"Bay(k) --> Size(1 + k, 1 + split.i, 1) I("Bay")"#,
+    ]);
+    let model = interp.derive(footprint(6.0, 4.0), "Lot").unwrap();
+    let mut sizes: Vec<(f64, f64)> = model
+        .terminals
+        .iter()
+        .map(|t| (t.scope.size.x, t.scope.size.y))
+        .collect();
+    sizes.sort_by(|a, b| a.1.total_cmp(&b.1));
+    assert_eq!(sizes, [(3.0, 1.0), (3.0, 2.0), (3.0, 3.0)]);
+}
+
+#[test]
 fn text_level_parameterized_recursion_with_guards() {
     // A tapering spire: each tier is 70% the height of the one below, four
     // tiers total, terminated by a guard on the counter parameter.

@@ -95,7 +95,7 @@ at derivation time:
 Extrude(rand(8, 14))                       # stochastic dimensions
 Split(Y) { scope.y / 4: Base | ~1: Rest }  # scope-adaptive sizes
 Scale(scope.x * 0.5, 1, 1)
-Bay(split.i)                               # call arguments
+Bay(split.i)                               # call arguments (the caller's position)
 ```
 
 | Element | Forms |
@@ -103,6 +103,11 @@ Bay(split.i)                               # call arguments
 | Operators | `+ - * / %`, `== != < <= > >=`, `&& \|\| !` (booleans are `0.0` / `1.0`) |
 | Functions | `rand()` `rand(max)` `rand(min, max)`, `floor` `ceil` `rint` `abs` `sqrt` `pow` `clamp` `min` `max` |
 | Variables | `scope.x` `scope.y` `scope.z` (current extents), `split.i` `split.n` (position in the last Split/Repeat), `depth`, plus any parameter, `attr`, or `const` name |
+
+A call's arguments are read in the rule that makes the call. In
+`Row --> Repeat(X, 1) { Bay(split.i) }` every bay is handed `Row`'s own
+position, not its own: read `split.i` inside `Bay` instead, or hand it on from
+there (`Bay --> Window(split.i)`).
 
 Failures are loud: division by zero, non-finite results, unknown names, and
 inverted ranges abort the derivation with a descriptive `ShapeError`.
